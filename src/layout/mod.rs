@@ -4,15 +4,29 @@
 // Auto heights are content-based: text is measured (via the font subsystem)
 // and wrapped at the available width, and element children stack naturally.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use euclid::{Point2D, Rect, Size2D, Vector2D};
 use markup5ever_rcdom::Handle;
 
 use crate::css::{
     compute_style, AlignItems, BoxSizing, ComputedStyle, CssVariables, Display, FlexDirection,
-    JustifyContent, Length,
+    JustifyContent, Length, Position,
 };
+use crate::css::parser::StyleSheet;
+pub(crate) mod inline;
+pub(crate) mod replaced;
+pub(crate) mod table;
+
+use crate::assets::{AssetStore, DecodedImage};
+
+impl std::fmt::Debug for AssetStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("AssetStore").field("base_dir", &self.base_dir).finish()
+    }
+}
 use crate::html;
 use crate::render::font as font_sys;
 
@@ -36,6 +50,8 @@ pub struct LayoutContext {
     /// Applied with the highest priority by `compute_style`; used for
     /// running CSS animations and IPC-driven transitions.
     pub style_overrides: HashMap<usize, Vec<(String, String)>>,
+    /// Shared resource cache for images/SVG/video.
+    pub assets: Rc<RefCell<AssetStore>>,
 }
 
 impl Default for LayoutContext {
@@ -45,6 +61,7 @@ impl Default for LayoutContext {
             viewport_height: 600.0,
             root_font_size: 16.0,
             style_overrides: HashMap::new(),
+            assets: Rc::new(RefCell::new(AssetStore::new(None))),
         }
     }
 }
@@ -62,6 +79,38 @@ pub struct LayoutBox {
     pub children: Vec<LayoutBox>,
     /// The CSS variables for this element (for inheritance)
     pub variables: CssVariables,
+    /// Text for an anonymous inline run (not part of the DOM as its own text).
+    pub text_run: Option<String>,
+    /// Anonymous boxes paint text only (no background/border).
+    pub anonymous: bool,
+    /// Decoded image/video frame to paint for replaced elements.
+    pub replaced_image: Option<Rc<DecodedImage>>,
+    /// Decoded CSS background image/gradient to paint.
+    pub background_image: Option<Rc<DecodedImage>>,
+    /// List marker text to draw for `display: list-item`.
+    pub list_marker: Option<String>,
+}
+
+impl LayoutBox {
+    fn new(
+        element: Handle,
+        rect: PixelRect,
+        style: ComputedStyle,
+        variables: CssVariables,
+    ) -> Self {
+        Self {
+            element,
+            rect,
+            style,
+            children: Vec::new(),
+            variables,
+            text_run: None,
+            anonymous: false,
+            replaced_image: None,
+            background_image: None,
+            list_marker: None,
+        }
+    }
 }
 
 impl LayoutBox {
@@ -132,6 +181,17 @@ fn resolve(length: Length, font_px: f32, ctx: &LayoutContext, parent_size: f32) 
     )
 }
 
+fn collapse_margins(a: f32, b: f32) -> f32 {
+    // CSS margin-collapsing (simplified): both positive -> max; both negative -> min; mixed -> sum.
+    if a >= 0.0 && b >= 0.0 {
+        a.max(b)
+    } else if a < 0.0 && b < 0.0 {
+        a.min(b)
+    } else {
+        a + b
+    }
+}
+
 /// Effective line height for a style, in pixels.
 fn line_height_px(style: &ComputedStyle, font_px: f32) -> f32 {
     match style.line_height {
@@ -155,8 +215,8 @@ fn text_options<'a>(
         style: &style.font_style,
         size: font_px,
         max_width,
-        letter_spacing: resolve(style.letter_spacing, font_px, ctx, 0.0),
-        word_spacing: resolve(style.word_spacing, font_px, ctx, 0.0),
+        letter_spacing: resolve(style.letter_spacing.clone(), font_px, ctx, 0.0),
+        word_spacing: resolve(style.word_spacing.clone(), font_px, ctx, 0.0),
         text_transform: &style.text_transform,
         white_space: &style.white_space,
     }
@@ -250,8 +310,8 @@ fn estimated_content_height(
                 ctx.viewport_height,
                 content_width,
             );
-            let margin_t = resolve(child_style.margin.top, child_font_px, ctx, content_width);
-            let margin_b = resolve(child_style.margin.bottom, child_font_px, ctx, content_width);
+            let margin_t = resolve(child_style.margin.top.clone(), child_font_px, ctx, content_width);
+            let margin_b = resolve(child_style.margin.bottom.clone(), child_font_px, ctx, content_width);
             stacked += margin_t
                 + estimated_border_height(
                     child,
@@ -287,11 +347,34 @@ fn estimated_border_height(
         ctx.viewport_height,
         border_width,
     );
-    let pad_t = resolve(style.padding.top, font_px, ctx, border_width);
-    let pad_b = resolve(style.padding.bottom, font_px, ctx, border_width);
-    let bor_t = resolve(style.border_width.top, font_px, ctx, border_width);
-    let bor_b = resolve(style.border_width.bottom, font_px, ctx, border_width);
-    let content_width = (border_width - pad_t - pad_b - bor_t - bor_b).max(0.0);
+    let pad_t = resolve(style.padding.top.clone(), font_px, ctx, border_width);
+    let pad_b = resolve(style.padding.bottom.clone(), font_px, ctx, border_width);
+    let bor_t = resolve(style.border_width.top.clone(), font_px, ctx, border_width);
+    let bor_b = resolve(style.border_width.bottom.clone(), font_px, ctx, border_width);
+    let pad_l = resolve(style.padding.left.clone(), font_px, ctx, border_width);
+    let pad_r = resolve(style.padding.right.clone(), font_px, ctx, border_width);
+    let bor_l = resolve(style.border_width.left.clone(), font_px, ctx, border_width);
+    let bor_r = resolve(style.border_width.right.clone(), font_px, ctx, border_width);
+    let extra_h = match style.box_sizing {
+        BoxSizing::ContentBox => pad_t + pad_b + bor_t + bor_b,
+        BoxSizing::BorderBox => 0.0,
+    };
+    // Replaced elements have an intrinsic size independent of their children.
+    if let Some(replaced) = replaced::replaced_content(element, style, ctx) {
+        let (_, h) = replaced::replaced_dimensions(
+            style, font_px, ctx, border_width, replaced.intrinsic,
+            (pad_l + pad_r, pad_t + pad_b, bor_l + bor_r, bor_t + bor_b),
+        );
+        return h;
+    }
+    if !matches!(style.height, Length::Auto | Length::None) {
+        let explicit = resolve(style.height.clone(), font_px, ctx, border_width);
+        return match style.box_sizing {
+            BoxSizing::ContentBox => explicit + extra_h,
+            BoxSizing::BorderBox => explicit,
+        };
+    }
+    let content_width = (border_width - pad_l - pad_r - bor_l - bor_r).max(0.0);
     let content = estimated_content_height(element, style, vars, ctx, stylesheets, content_width);
     content + pad_t + pad_b + bor_t + bor_b
 }
@@ -306,6 +389,10 @@ pub fn layout_document(
     let root = html::find_first_by_tag(document, "body")
         .or_else(|| html::find_first_by_tag(document, "html"))
         .unwrap_or_else(|| document.clone());
+
+    let mut all_sheets = std::vec![crate::css::ua_stylesheet_parsed().clone()];
+    all_sheets.extend_from_slice(stylesheets);
+    let stylesheets = &all_sheets;
 
     let root_siblings = html::children(&root);
     let root_element_children: Vec<Handle> = root_siblings
@@ -329,18 +416,36 @@ pub fn layout_document(
         (ComputedStyle::default(), CssVariables::new())
     };
 
-    let mut root_box = LayoutBox {
-        element: root.clone(),
-        rect: Rect::new(
-            PixelPoint::new(0.0, 0.0),
-            PixelSize::new(ctx.viewport_width, ctx.viewport_height),
+    // Apply root margins so UA defaults like `body { margin: 8px; }` take effect.
+    let root_font_px = style.font_size.to_px(
+        ctx.root_font_size,
+        ctx.root_font_size,
+        ctx.viewport_width,
+        ctx.viewport_height,
+        ctx.viewport_width,
+    );
+    let margin_l = resolve(style.margin.left.clone(), root_font_px, ctx, ctx.viewport_width);
+    let margin_r = resolve(style.margin.right.clone(), root_font_px, ctx, ctx.viewport_width);
+    let margin_t = resolve(style.margin.top.clone(), root_font_px, ctx, ctx.viewport_width);
+    let margin_b = resolve(style.margin.bottom.clone(), root_font_px, ctx, ctx.viewport_width);
+    let root_width = (ctx.viewport_width - margin_l - margin_r).max(0.0);
+    let root_height = (ctx.viewport_height - margin_t - margin_b).max(0.0);
+
+    let mut root_box = LayoutBox::new(
+        root.clone(),
+        Rect::new(
+            PixelPoint::new(margin_l, margin_t),
+            PixelSize::new(root_width, root_height),
         ),
         style,
-        children: Vec::new(),
-        variables: vars.clone(),
-    };
+        vars.clone(),
+    );
 
     // Layout children
+    let viewport_rect = PixelRect::new(
+        PixelPoint::new(0.0, 0.0),
+        PixelSize::new(ctx.viewport_width, ctx.viewport_height),
+    );
     let content = root_box.content_rect(ctx);
     root_box.children = layout_children(
         &root,
@@ -349,7 +454,26 @@ pub fn layout_document(
         stylesheets,
         &root_box.style,
         &vars,
+        viewport_rect,
     );
+
+    // If root height is auto-like in practice, grow to fit content.
+    if matches!(root_box.style.height, Length::Auto) {
+        let mut bottom = content.origin.y;
+        for child in &root_box.children {
+            bottom = bottom.max(child.rect.max_y() + child.margin_px(ctx)[2]);
+        }
+        let pad_b = resolve(root_box.style.padding.bottom.clone(), root_font_px, ctx, root_width);
+        let bor_b = resolve(root_box.style.border_width.bottom.clone(), root_font_px, ctx, root_width);
+        let content_bottom = bottom + pad_b + bor_b;
+        if content_bottom > root_box.rect.max_y() {
+            root_box.rect.size.height = content_bottom - root_box.rect.origin.y;
+        }
+    }
+
+    // Keep bottom margin from creating negative-looking scroll bounds; it's
+    // accounted for by content extents/max_bottom in the app.
+    let _ = margin_b;
 
     root_box
 }
@@ -375,9 +499,10 @@ fn layout_children(
     element: &Handle,
     content_rect: PixelRect,
     ctx: &LayoutContext,
-    stylesheets: &[crate::css::parser::StyleSheet],
+    stylesheets: &[StyleSheet],
     parent_style: &ComputedStyle,
     parent_vars: &CssVariables,
+    abspos_containing: PixelRect,
 ) -> Vec<LayoutBox> {
     let children = html::children(element);
     let element_children: Vec<Handle> = children
@@ -386,205 +511,355 @@ fn layout_children(
         .cloned()
         .collect();
 
-    if element_children.is_empty() {
-        return Vec::new();
-    }
-
-    // Determine layout mode based on parent's display
     match parent_style.display {
-        Display::Flex | Display::InlineFlex => layout_flex_container(
-            element_children,
-            content_rect,
-            ctx,
-            stylesheets,
-            parent_style,
-            parent_vars,
+        Display::Flex | Display::InlineFlex => {
+            let mut boxes = flex_or_grid_direct_text(element, parent_style, content_rect, ctx);
+            boxes.extend(layout_flex_container(
+                element_children, content_rect, ctx, stylesheets, parent_style, parent_vars,
+                abspos_containing,
+            ));
+            boxes
+        }
+        Display::Grid | Display::InlineGrid => {
+            let mut boxes = flex_or_grid_direct_text(element, parent_style, content_rect, ctx);
+            boxes.extend(layout_grid_container(
+                element_children, content_rect, ctx, stylesheets, parent_style, parent_vars,
+                abspos_containing,
+            ));
+            boxes
+        }
+        Display::Table => {
+            let (boxes, _) = table::layout_table(
+                element, content_rect, ctx, stylesheets, parent_style, parent_vars,
+                abspos_containing,
+            );
+            boxes
+        }
+        Display::TableRow => table::layout_row_children(
+            element, content_rect, ctx, stylesheets, parent_style, parent_vars,
+            abspos_containing,
         ),
-        Display::Grid | Display::InlineGrid => layout_grid_container(
-            element_children,
-            content_rect,
-            ctx,
-            stylesheets,
-            parent_style,
-            parent_vars,
-        ),
-        _ => layout_block_container(
-            element_children,
-            content_rect,
-            ctx,
-            stylesheets,
-            parent_style,
-            parent_vars,
-        ),
+        _ => {
+            let (boxes, _) = inline::layout_inline_flow(
+                element, content_rect, ctx, stylesheets, parent_style, parent_vars,
+                abspos_containing,
+            );
+            boxes
+        }
     }
 }
 
-/// Block layout: stack children vertically.
-fn layout_block_container(
-    children: Vec<Handle>,
+/// Direct text of flex/grid containers becomes an anonymous item at the top
+/// of the content area (the renderer draws it from `text_run`).
+fn flex_or_grid_direct_text(
+    element: &Handle,
+    parent_style: &ComputedStyle,
     content_rect: PixelRect,
     ctx: &LayoutContext,
-    stylesheets: &[crate::css::parser::StyleSheet],
-    parent_style: &ComputedStyle,
-    parent_vars: &CssVariables,
 ) -> Vec<LayoutBox> {
-    let mut boxes = Vec::new();
-    let mut y_offset = content_rect.origin.y;
-    let available_width = content_rect.width();
+    let text = html::direct_text(element);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let font_px = parent_style.font_size.to_px(
+        ctx.root_font_size, ctx.root_font_size, ctx.viewport_width,
+        ctx.viewport_height, content_rect.width(),
+    );
+    let opts = text_options(parent_style, font_px, content_rect.width(), ctx);
+    let lines = font_sys::wrap_text(&text, &opts);
+    let lh = line_height_px(parent_style, font_px);
+    let parent_vars = CssVariables::new();
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let w = font_sys::measure_line(&line, &opts);
+            let mut b = LayoutBox::new(
+                element.clone(),
+                PixelRect::new(
+                    PixelPoint::new(content_rect.origin.x, content_rect.origin.y + i as f32 * lh),
+                    PixelSize::new(w, lh),
+                ),
+                parent_style.clone(),
+                parent_vars.clone(),
+            );
+            b.text_run = Some(line);
+            b.anonymous = true;
+            b
+        })
+        .collect()
+}
 
-    for (index, child) in children.iter().enumerate() {
-        let siblings: Vec<Handle> = children.clone();
-        let (style, vars) = compute_style(
-            child,
-            stylesheets,
-            Some(parent_style),
-            parent_vars,
-            index,
-            &siblings,
-            ctx.root_font_size,
-            &ctx.style_overrides,
-        );
+/// Build a complete layout box for one element: resolves replaced content,
+/// background images, children, auto height, list marker, and positioning.
+pub(crate) fn layout_element_box(
+    element: &Handle,
+    style: ComputedStyle,
+    vars: CssVariables,
+    mut rect: PixelRect,
+    ctx: &LayoutContext,
+    stylesheets: &[StyleSheet],
+    abspos_containing: PixelRect,
+    list_index: usize,
+    apply_css_size: bool,
+    inline_available_width: Option<f32>,
+) -> LayoutBox {
+    let font_px = style.font_size.to_px(
+        ctx.root_font_size,
+        ctx.root_font_size,
+        ctx.viewport_width,
+        ctx.viewport_height,
+        rect.width().max(1.0),
+    );
+    let available_w = rect.width();
+    let pad_l = resolve(style.padding.left.clone(), font_px, ctx, available_w);
+    let pad_r = resolve(style.padding.right.clone(), font_px, ctx, available_w);
+    let pad_t = resolve(style.padding.top.clone(), font_px, ctx, available_w);
+    let pad_b = resolve(style.padding.bottom.clone(), font_px, ctx, available_w);
+    let bor_l = resolve(style.border_width.left.clone(), font_px, ctx, available_w);
+    let bor_r = resolve(style.border_width.right.clone(), font_px, ctx, available_w);
+    let bor_t = resolve(style.border_width.top.clone(), font_px, ctx, available_w);
+    let bor_b = resolve(style.border_width.bottom.clone(), font_px, ctx, available_w);
+    let box_sizing_w = match style.box_sizing {
+        BoxSizing::ContentBox => pad_l + pad_r + bor_l + bor_r,
+        BoxSizing::BorderBox => 0.0,
+    };
+    let box_sizing_h = match style.box_sizing {
+        BoxSizing::ContentBox => pad_t + pad_b + bor_t + bor_b,
+        BoxSizing::BorderBox => 0.0,
+    };
 
-        if style.display == Display::None || style.visibility == crate::css::Visibility::Hidden {
-            continue;
-        }
-
-        let font_px = style.font_size.to_px(
-            ctx.root_font_size,
-            ctx.root_font_size,
-            ctx.viewport_width,
-            ctx.viewport_height,
-            available_width,
-        );
-
-        // Resolve dimensions
-        let margin_l = resolve(style.margin.left, font_px, ctx, available_width);
-        let margin_r = resolve(style.margin.right, font_px, ctx, available_width);
-        let margin_t = resolve(style.margin.top, font_px, ctx, available_width);
-        let margin_b = resolve(style.margin.bottom, font_px, ctx, available_width);
-        let pad_l = resolve(style.padding.left, font_px, ctx, available_width);
-        let pad_r = resolve(style.padding.right, font_px, ctx, available_width);
-        let pad_t = resolve(style.padding.top, font_px, ctx, available_width);
-        let pad_b = resolve(style.padding.bottom, font_px, ctx, available_width);
-        let bor_l = resolve(style.border_width.left, font_px, ctx, available_width);
-        let bor_r = resolve(style.border_width.right, font_px, ctx, available_width);
-        let bor_t = resolve(style.border_width.top, font_px, ctx, available_width);
-        let bor_b = resolve(style.border_width.bottom, font_px, ctx, available_width);
-
-        let box_sizing_width = match style.box_sizing {
-            BoxSizing::ContentBox => pad_l + pad_r + bor_l + bor_r,
-            BoxSizing::BorderBox => 0.0,
-        };
-        let box_sizing_height = match style.box_sizing {
-            BoxSizing::ContentBox => pad_t + pad_b + bor_t + bor_b,
-            BoxSizing::BorderBox => 0.0,
-        };
-
-        // Width: if auto, fill available space (minus margins)
+    if apply_css_size {
         let mut width = match &style.width {
-            Length::Auto => (available_width - margin_l - margin_r).max(0.0),
-            Length::None => 0.0,
+            Length::Auto | Length::None => available_w,
             l => {
-                let resolved = resolve(*l, font_px, ctx, available_width);
+                let resolved = resolve(l.clone(), font_px, ctx, available_w);
                 match style.box_sizing {
-                    BoxSizing::ContentBox => resolved + box_sizing_width,
+                    BoxSizing::ContentBox => resolved + box_sizing_w,
                     BoxSizing::BorderBox => resolved,
                 }
             }
         };
-        // Clamp by min/max width.
         if !matches!(style.max_width, Length::None) {
-            width = width.min(resolve(style.max_width, font_px, ctx, available_width));
+            width = width.min(resolve(style.max_width.clone(), font_px, ctx, available_w));
         }
         if !matches!(style.min_width, Length::Auto | Length::None) {
-            width = width.max(resolve(style.min_width, font_px, ctx, available_width));
+            width = width.max(resolve(style.min_width.clone(), font_px, ctx, available_w));
         }
-
-        // Height: auto means content-based; start at 0 and adjust below.
-        let mut height = match &style.height {
-            Length::Auto => 0.0,
-            Length::None => 0.0,
-            l => {
-                let resolved = resolve(*l, font_px, ctx, available_width);
-                match style.box_sizing {
-                    BoxSizing::ContentBox => resolved + box_sizing_height,
-                    BoxSizing::BorderBox => resolved,
-                }
-            }
-        };
-
-        let x = content_rect.origin.x + margin_l;
-        let y = y_offset + margin_t;
-
-        let rect = Rect::new(
-            PixelPoint::new(x, y),
-            PixelSize::new(width, height),
-        );
-
-        let mut layout_box = LayoutBox {
-            element: child.clone(),
-            rect,
-            style: style.clone(),
-            children: Vec::new(),
-            variables: vars.clone(),
-        };
-
-        // Layout children recursively
-        let child_content = layout_box.content_rect(ctx);
-        layout_box.children = layout_children(
-            child,
-            child_content,
-            ctx,
-            stylesheets,
-            &layout_box.style,
-            &layout_box.variables,
-        );
-
-        // If height was auto, compute from children and/or wrapped text.
-        if matches!(style.height, Length::Auto) {
-            let mut auto_border_height = 0.0;
-            if !layout_box.children.is_empty() {
-                let children_bottom = layout_box
-                    .children
-                    .iter()
-                    .map(|c| c.rect.max_y())
-                    .fold(rect.origin.y, f32::max);
-                auto_border_height = (children_bottom - rect.origin.y + pad_b + bor_b).max(0.0);
-            }
-            // Wrapped direct text height.
-            let text_h = text_content_height(
-                child,
-                &style,
-                font_px,
-                (width - pad_l - pad_r - bor_l - bor_r).max(0.0),
-                ctx,
-            );
-            auto_border_height = auto_border_height.max(text_h + pad_t + pad_b + bor_t + bor_b);
-            height = match style.box_sizing {
-                BoxSizing::ContentBox => auto_border_height - pad_t - pad_b - bor_t - bor_b,
-                BoxSizing::BorderBox => auto_border_height,
-            }
-            .max(0.0);
-            layout_box.rect.size.height = height;
-        }
-
-        // Clamp by min/max height.
-        let mut final_height = layout_box.rect.height();
-        if !matches!(style.max_height, Length::None) {
-            final_height =
-                final_height.min(resolve(style.max_height, font_px, ctx, available_width));
-        }
-        if !matches!(style.min_height, Length::Auto | Length::None) {
-            final_height =
-                final_height.max(resolve(style.min_height, font_px, ctx, available_width));
-        }
-        layout_box.rect.size.height = final_height.max(0.0);
-
-        y_offset = layout_box.rect.max_y() + margin_b;
-        boxes.push(layout_box);
+        rect.size.width = width.max(0.0);
     }
 
-    boxes
+    let mut b = LayoutBox::new(element.clone(), rect, style.clone(), vars.clone());
+    b.background_image = replaced::resolve_background_image(&style, ctx);
+
+    // Replaced elements: intrinsic dimensions and decoded content.
+    if let Some(replaced) = replaced::replaced_content(element, &style, ctx) {
+        let (w, h) = replaced::replaced_dimensions(
+            &style, font_px, ctx, rect.width(), replaced.intrinsic,
+            (pad_l + pad_r, pad_t + pad_b, bor_l + bor_r, bor_t + bor_b),
+        );
+        rect.size = PixelSize::new(w, h);
+        b.rect = rect;
+        b.replaced_image = replaced.image;
+        apply_positioning(&mut b, abspos_containing, ctx);
+        return b;
+    }
+
+    // Absolute containing block for descendants: the padding box of a
+    // positioned ancestor, otherwise inherit the nearest positioned ancestor.
+    let child_abspos = if style.position != Position::Static {
+        padding_box(&b, ctx)
+    } else {
+        abspos_containing
+    };
+
+    // Explicit CSS height overrides the caller's rect when allowed; otherwise
+    // the caller (flex/grid/table) has already computed a height for us.
+    let explicit_height = if apply_css_size {
+        match &style.height {
+            Length::Auto | Length::None => None,
+            l => Some(match style.box_sizing {
+                BoxSizing::ContentBox => resolve(l.clone(), font_px, ctx, rect.width()) + box_sizing_h,
+                BoxSizing::BorderBox => resolve(l.clone(), font_px, ctx, rect.width()),
+            }),
+        }
+    } else if rect.height() > 0.0 {
+        Some(rect.height())
+    } else {
+        None
+    };
+    let auto_height = explicit_height.is_none();
+    if let Some(h) = explicit_height {
+        b.rect.size.height = h;
+    }
+    // For auto height, compute an estimate before laying out children so
+    // flex stretch, grid rows and tables have a real containing height.
+    if auto_height
+        && matches!(
+            style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::Table
+        )
+    {
+        let est = estimated_border_height(element, &style, &vars, ctx, stylesheets, rect.width());
+        b.rect.size.height = est;
+    }
+
+    // List item marker.
+    if style.display == Display::ListItem {
+        b.list_marker = list_marker_text(&style, list_index);
+    }
+
+    let mut content = b.content_rect(ctx);
+    let shrink_to_fit = inline_available_width.is_some()
+        && style.display.is_inline_level()
+        && matches!(style.width, Length::Auto | Length::None)
+        && b.rect.width() <= 0.0;
+    if shrink_to_fit {
+        content.size.width = inline_available_width.unwrap().max(1.0);
+    }
+    b.children = layout_children(
+        element, content, ctx, stylesheets, &b.style, &b.variables, child_abspos,
+    );
+
+    if auto_height {
+        let bottom = b.children.iter().map(|c| c.rect.max_y()).fold(content.origin.y, f32::max);
+        let has_text_runs = b.children.iter().any(|c| c.anonymous);
+        let text_h = if has_text_runs {
+            0.0
+        } else {
+            text_content_height(element, &style, font_px, content.width(), ctx)
+        };
+        let inner_bottom = bottom.max(content.origin.y + text_h);
+        let pad_b = resolve(style.padding.bottom.clone(), font_px, ctx, rect.width());
+        let bor_b = resolve(style.border_width.bottom.clone(), font_px, ctx, rect.width());
+        let border_h = (inner_bottom + pad_b + bor_b - b.rect.origin.y).max(0.0);
+        b.rect.size.height = match style.box_sizing {
+            BoxSizing::ContentBox => {
+                let pad_t = resolve(style.padding.top.clone(), font_px, ctx, rect.width());
+                let bor_t = resolve(style.border_width.top.clone(), font_px, ctx, rect.width());
+                (border_h - pad_t - pad_b - bor_t - bor_b).max(0.0)
+            }
+            BoxSizing::BorderBox => border_h,
+        };
+    }
+
+    // Clamp height by min/max height.
+    let mut h = b.rect.height();
+    if !matches!(style.max_height, Length::None) {
+        h = h.min(resolve(style.max_height.clone(), font_px, ctx, b.rect.width()));
+    }
+    if !matches!(style.min_height, Length::Auto | Length::None) {
+        h = h.max(resolve(style.min_height.clone(), font_px, ctx, b.rect.width()));
+    }
+    b.rect.size.height = h.max(0.0);
+
+    if shrink_to_fit {
+        let right = b
+            .children
+            .iter()
+            .map(|c| c.rect.max_x())
+            .fold(content.origin.x, f32::max);
+        b.rect.size.width = (right - b.rect.origin.x + pad_r + bor_r).max(0.0);
+    }
+
+    apply_positioning(&mut b, abspos_containing, ctx);
+    b
+}
+
+/// Padding box of a box (used as the containing block for absolute children).
+fn padding_box(b: &LayoutBox, ctx: &LayoutContext) -> PixelRect {
+    let f = b.font_px(ctx);
+    let w = b.rect.width();
+    let bt = resolve(b.style.border_width.top.clone(), f, ctx, w);
+    let br = resolve(b.style.border_width.right.clone(), f, ctx, w);
+    let bb = resolve(b.style.border_width.bottom.clone(), f, ctx, w);
+    let bl = resolve(b.style.border_width.left.clone(), f, ctx, w);
+    PixelRect::new(
+        PixelPoint::new(b.rect.origin.x + bl, b.rect.origin.y + bt),
+        PixelSize::new((w - bl - br).max(0.0), (b.rect.height() - bt - bb).max(0.0)),
+    )
+}
+
+/// Apply `position: relative` / `position: absolute` offsets.
+fn apply_positioning(b: &mut LayoutBox, containing: PixelRect, ctx: &LayoutContext) {
+    if b.style.position == Position::Static {
+        return;
+    }
+    let f = b.font_px(ctx);
+    let cw = containing.width();
+    let ch = containing.height();
+    let is_abs = b.style.position == Position::Absolute;
+    let left = if matches!(b.style.left, Length::Auto) { None } else { Some(resolve(b.style.left.clone(), f, ctx, cw)) };
+    let right = if matches!(b.style.right, Length::Auto) { None } else { Some(resolve(b.style.right.clone(), f, ctx, cw)) };
+    let top = if matches!(b.style.top, Length::Auto) { None } else { Some(resolve(b.style.top.clone(), f, ctx, ch)) };
+    let bottom = if matches!(b.style.bottom, Length::Auto) { None } else { Some(resolve(b.style.bottom.clone(), f, ctx, ch)) };
+
+    if is_abs {
+        if let Some(l) = left {
+            b.rect.origin.x = containing.origin.x + l;
+        } else if let Some(r) = right {
+            b.rect.origin.x = containing.max_x() - r - b.rect.width();
+        }
+        if let Some(t) = top {
+            b.rect.origin.y = containing.origin.y + t;
+        } else if let Some(bo) = bottom {
+            b.rect.origin.y = containing.max_y() - bo - b.rect.height();
+        }
+    } else {
+        if let Some(l) = left {
+            b.rect.origin.x += l;
+        } else if let Some(r) = right {
+            b.rect.origin.x -= r;
+        }
+        if let Some(t) = top {
+            b.rect.origin.y += t;
+        } else if let Some(bo) = bottom {
+            b.rect.origin.y -= bo;
+        }
+    }
+}
+
+/// Generate the marker glyphs for `display: list-item`.
+fn list_marker_text(style: &ComputedStyle, index: usize) -> Option<String> {
+    match style.list_style_type.as_str() {
+        "none" => None,
+        "disc" => Some("•".to_string()),
+        "circle" => Some("◦".to_string()),
+        "square" => Some("▪".to_string()),
+        "decimal" => Some(format!("{}.", index + 1)),
+        "decimal-leading-zero" => Some(format!("{:02}.", index + 1)),
+        "lower-alpha" | "lower-latin" => Some(format!("{}.", alpha_index(index))),
+        "upper-alpha" | "upper-latin" => Some(format!("{}.", alpha_index(index).to_ascii_uppercase())),
+        "lower-roman" => Some(format!("{}.", roman(index + 1).to_lowercase())),
+        "upper-roman" => Some(format!("{}.", roman(index + 1))),
+        _ => Some("•".to_string()),
+    }
+}
+
+fn alpha_index(mut n: usize) -> String {
+    let mut out = String::new();
+    loop {
+        let rem = n % 26;
+        out.insert(0, (b'a' + rem as u8) as char);
+        n = n / 26;
+        if n == 0 { break; }
+        n -= 1;
+    }
+    out
+}
+
+fn roman(mut n: usize) -> String {
+    let table = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"),
+        (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"),
+        (4, "IV"), (1, "I")];
+    let mut out = String::new();
+    for (val, sym) in table {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+    out
 }
 
 /// Flexbox layout.
@@ -595,6 +870,7 @@ fn layout_flex_container(
     stylesheets: &[crate::css::parser::StyleSheet],
     parent_style: &ComputedStyle,
     parent_vars: &CssVariables,
+    abspos_containing: PixelRect,
 ) -> Vec<LayoutBox> {
     // Compute styles for all children first
     let mut child_data: Vec<(Handle, ComputedStyle, CssVariables)> = Vec::new();
@@ -664,17 +940,17 @@ fn layout_flex_container(
         let (margin_main_start, margin_main_end, margin_cross_start, margin_cross_end) = if is_row
         {
             (
-                resolve(style.margin.left, item_font_px, ctx, container_width),
-                resolve(style.margin.right, item_font_px, ctx, container_width),
-                resolve(style.margin.top, item_font_px, ctx, container_width),
-                resolve(style.margin.bottom, item_font_px, ctx, container_width),
+                resolve(style.margin.left.clone(), item_font_px, ctx, container_width),
+                resolve(style.margin.right.clone(), item_font_px, ctx, container_width),
+                resolve(style.margin.top.clone(), item_font_px, ctx, container_width),
+                resolve(style.margin.bottom.clone(), item_font_px, ctx, container_width),
             )
         } else {
             (
-                resolve(style.margin.top, item_font_px, ctx, container_height),
-                resolve(style.margin.bottom, item_font_px, ctx, container_height),
-                resolve(style.margin.left, item_font_px, ctx, container_width),
-                resolve(style.margin.right, item_font_px, ctx, container_width),
+                resolve(style.margin.top.clone(), item_font_px, ctx, container_height),
+                resolve(style.margin.bottom.clone(), item_font_px, ctx, container_height),
+                resolve(style.margin.left.clone(), item_font_px, ctx, container_width),
+                resolve(style.margin.right.clone(), item_font_px, ctx, container_width),
             )
         };
 
@@ -702,13 +978,13 @@ fn layout_flex_container(
                     }
                 }
                 Length::None => 0.0,
-                l => resolve(*l, item_font_px, ctx, container_width),
+                l => resolve(l.clone(), item_font_px, ctx, container_width),
             }
         } else {
             match &style.height {
                 Length::Auto => intrinsic_cross,
                 Length::None => 0.0,
-                l => resolve(*l, item_font_px, ctx, container_height),
+                l => resolve(l.clone(), item_font_px, ctx, container_height),
             }
         };
 
@@ -716,13 +992,13 @@ fn layout_flex_container(
             match &style.height {
                 Length::Auto => intrinsic_cross.max(0.0),
                 Length::None => 0.0,
-                l => resolve(*l, item_font_px, ctx, container_height),
+                l => resolve(l.clone(), item_font_px, ctx, container_height),
             }
         } else {
             match &style.width {
                 Length::Auto => 0.0,
                 Length::None => 0.0,
-                l => resolve(*l, item_font_px, ctx, container_width),
+                l => resolve(l.clone(), item_font_px, ctx, container_width),
             }
         };
 
@@ -896,23 +1172,9 @@ fn layout_flex_container(
             Rect::new(PixelPoint::new(x, y), PixelSize::new(width, height))
         };
 
-        let mut layout_box = LayoutBox {
-            element: item.element.clone(),
-            rect,
-            style: item.style.clone(),
-            children: Vec::new(),
-            variables: item.vars.clone(),
-        };
-
-        // Layout children recursively
-        let child_content = layout_box.content_rect(ctx);
-        layout_box.children = layout_children(
-            &item.element,
-            child_content,
-            ctx,
-            stylesheets,
-            &layout_box.style,
-            &layout_box.variables,
+        let mut layout_box = layout_element_box(
+            &item.element, item.style.clone(), item.vars.clone(), rect,
+            ctx, stylesheets, abspos_containing, i, false, None,
         );
 
         // If height was auto in a column flex parent the base size came from
@@ -951,6 +1213,7 @@ fn layout_grid_container(
     stylesheets: &[crate::css::parser::StyleSheet],
     parent_style: &ComputedStyle,
     parent_vars: &CssVariables,
+    abspos_containing: PixelRect,
 ) -> Vec<LayoutBox> {
     // Parse grid template
     let columns = parse_grid_template(&parent_style.grid_template_columns);
@@ -967,8 +1230,8 @@ fn layout_grid_container(
         ctx.viewport_height,
         container_width,
     );
-    let row_gap = resolve(parent_style.grid_gap, parent_font_px, ctx, container_width);
-    let col_gap = resolve(parent_style.grid_column_gap, parent_font_px, ctx, container_width);
+    let row_gap = resolve(parent_style.grid_gap.clone(), parent_font_px, ctx, container_width);
+    let col_gap = resolve(parent_style.grid_column_gap.clone(), parent_font_px, ctx, container_width);
 
     // Compute styles for visible children up front so auto-placement skips
     // hidden items without leaving holes.
@@ -1061,23 +1324,10 @@ fn layout_grid_container(
         let width = col_sizes[col_idx];
         let height = row_sizes.get(row_idx).copied().unwrap_or(0.0);
 
-        let mut layout_box = LayoutBox {
-            element: child.clone(),
-            rect: Rect::new(PixelPoint::new(x, y), PixelSize::new(width, height)),
-            style: style.clone(),
-            children: Vec::new(),
-            variables: vars.clone(),
-        };
-
-        // Layout children recursively
-        let child_content = layout_box.content_rect(ctx);
-        layout_box.children = layout_children(
-            child,
-            child_content,
-            ctx,
-            stylesheets,
-            &layout_box.style,
-            &layout_box.variables,
+        let layout_box = layout_element_box(
+            child, style.clone(), vars.clone(),
+            Rect::new(PixelPoint::new(x, y), PixelSize::new(width, height)),
+            ctx, stylesheets, abspos_containing, index, false, None,
         );
 
         boxes.push(layout_box);

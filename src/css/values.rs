@@ -315,6 +315,14 @@ fn named_color(name: &str) -> Option<Color> {
 
 /// A CSS length value with unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CalcOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Length {
     Px(f32),
     Em(f32),
@@ -322,6 +330,13 @@ pub enum Length {
     Percent(f32),
     Vw(f32),
     Vh(f32),
+    Vmin(f32),
+    Vmax(f32),
+    Ch(f32),
+    Calc(Box<Length>, CalcOp, Box<Length>),
+    Min(Vec<Length>),
+    Max(Vec<Length>),
+    Clamp(Box<Length>, Box<Length>, Box<Length>),
     Auto,
     None,
 }
@@ -339,14 +354,44 @@ impl Length {
             return Some(Length::Px(0.0));
         }
 
-        // Try to parse number + unit
+        // Math functions: calc(), min(), max(), clamp()
+        if let Some(inner) = s.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
+            return parse_calc_expr(inner);
+        }
+        if let Some(inner) = s.strip_prefix("min(").and_then(|s| s.strip_suffix(')')) {
+            let items = split_length_args(inner);
+            if !items.is_empty() {
+                return Some(Length::Min(items));
+            }
+        }
+        if let Some(inner) = s.strip_prefix("max(").and_then(|s| s.strip_suffix(')')) {
+            let items = split_length_args(inner);
+            if !items.is_empty() {
+                return Some(Length::Max(items));
+            }
+        }
+        if let Some(inner) = s.strip_prefix("clamp(").and_then(|s| s.strip_suffix(')')) {
+            let items = split_length_args(inner);
+            if items.len() == 3 {
+                return Some(Length::Clamp(
+                    Box::new(items[0].clone()),
+                    Box::new(items[1].clone()),
+                    Box::new(items[2].clone()),
+                ));
+            }
+        }
+
+        // Try to parse number + unit (longest suffix first)
         for (suffix, constructor) in [
-            ("px", Length::Px as fn(f32) -> Length),
-            ("em", Length::Em),
+            ("vmin", Length::Vmin as fn(f32) -> Length),
+            ("vmax", Length::Vmax),
             ("rem", Length::Rem),
-            ("%", Length::Percent),
+            ("px", Length::Px),
+            ("em", Length::Em),
             ("vw", Length::Vw),
             ("vh", Length::Vh),
+            ("ch", Length::Ch),
+            ("%", Length::Percent),
         ] {
             if let Some(num_str) = s.strip_suffix(suffix) {
                 if let Ok(val) = num_str.trim().parse::<f32>() {
@@ -375,6 +420,27 @@ impl Length {
             Length::Percent(v) => parent_size * v / 100.0,
             Length::Vw(v) => viewport_width * v / 100.0,
             Length::Vh(v) => viewport_height * v / 100.0,
+            Length::Vmin(v) => viewport_width.min(viewport_height) * v / 100.0,
+            Length::Vmax(v) => viewport_width.max(viewport_height) * v / 100.0,
+            Length::Ch(v) => v * font_size * 0.5,
+            Length::Calc(a, op, b) => {
+                let av = a.to_px(font_size, root_font_size, viewport_width, viewport_height, parent_size);
+                let bv = b.to_px(font_size, root_font_size, viewport_width, viewport_height, parent_size);
+                match op {
+                    CalcOp::Add => av + bv,
+                    CalcOp::Sub => av - bv,
+                    CalcOp::Mul => av * bv,
+                    CalcOp::Div => if bv != 0.0 { av / bv } else { 0.0 },
+                }
+            }
+            Length::Min(items) => items.iter().map(|l| l.to_px(font_size, root_font_size, viewport_width, viewport_height, parent_size)).fold(f32::INFINITY, f32::min),
+            Length::Max(items) => items.iter().map(|l| l.to_px(font_size, root_font_size, viewport_width, viewport_height, parent_size)).fold(f32::NEG_INFINITY, f32::max),
+            Length::Clamp(lo, val, hi) => {
+                let lo = lo.to_px(font_size, root_font_size, viewport_width, viewport_height, parent_size);
+                let val = val.to_px(font_size, root_font_size, viewport_width, viewport_height, parent_size);
+                let hi = hi.to_px(font_size, root_font_size, viewport_width, viewport_height, parent_size);
+                val.clamp(lo.min(hi), lo.max(hi))
+            }
             Length::Auto | Length::None => 0.0,
         }
     }
@@ -389,10 +455,81 @@ impl fmt::Display for Length {
             Length::Percent(v) => write!(f, "{}%", v),
             Length::Vw(v) => write!(f, "{}vw", v),
             Length::Vh(v) => write!(f, "{}vh", v),
+            Length::Vmin(v) => write!(f, "{}vmin", v),
+            Length::Vmax(v) => write!(f, "{}vmax", v),
+            Length::Ch(v) => write!(f, "{}ch", v),
+            Length::Calc(a, op, b) => write!(f, "calc({} {} {})", a, match op { CalcOp::Add => "+", CalcOp::Sub => "-", CalcOp::Mul => "*", CalcOp::Div => "/" }, b),
+            Length::Min(items) => write!(f, "min({})", items.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")),
+            Length::Max(items) => write!(f, "max({})", items.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")),
+            Length::Clamp(a, b, c) => write!(f, "clamp({},{},{})", a, b, c),
             Length::Auto => write!(f, "auto"),
             Length::None => write!(f, "none"),
         }
     }
+}
+
+fn split_length_args(s: &str) -> Vec<Length> {
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut out = Vec::new();
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                if let Some(l) = Length::parse(s[start..i].trim()) {
+                    out.push(l);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(l) = Length::parse(s[start..].trim()) {
+        out.push(l);
+    }
+    out
+}
+
+/// Parse a calc() expression supporting +, -, *, / and nested parentheses.
+fn parse_calc_expr(s: &str) -> Option<Length> {
+    let s = s.trim();
+    // Find lowest-precedence operator at top level
+    let mut depth = 0i32;
+    let mut last_add = None;
+    let mut last_sub = None;
+    let mut last_mul = None;
+    let mut last_div = None;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 => match c {
+                '+' => last_add = Some(i),
+                '-' if i > 0 => last_sub = Some(i),
+                '*' => last_mul = Some(i),
+                '/' => last_div = Some(i),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if let Some(i) = last_add.or(last_sub) {
+        let op = if s.as_bytes()[i] == b'+' { CalcOp::Add } else { CalcOp::Sub };
+        let left = parse_calc_expr(&s[..i])?;
+        let right = parse_calc_expr(&s[i + 1..])?;
+        return Some(Length::Calc(Box::new(left), op, Box::new(right)));
+    }
+    if let Some(i) = last_mul.or(last_div) {
+        let op = if s.as_bytes()[i] == b'*' { CalcOp::Mul } else { CalcOp::Div };
+        let left = parse_calc_expr(&s[..i])?;
+        let right = parse_calc_expr(&s[i + 1..])?;
+        return Some(Length::Calc(Box::new(left), op, Box::new(right)));
+    }
+    if s.starts_with('(') && s.ends_with(')') {
+        return parse_calc_expr(&s[1..s.len() - 1]);
+    }
+    Length::parse(s)
 }
 
 /// A CSS time value (for transitions and animations).

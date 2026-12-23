@@ -1,0 +1,3 @@
+[env]
+# Use system SDL2 headers/libs (no pkg-config on this system).
+SDL2_INCLUDE_PATH = "/usr/include/SDL2"

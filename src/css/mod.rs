@@ -72,7 +72,7 @@ impl CssVariables {
 // ---------------------------------------------------------------------------
 
 /// Box sides (top, right, bottom, left).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BoxSides {
     pub top: Length,
     pub right: Length,
@@ -89,17 +89,17 @@ impl Default for Length {
 impl BoxSides {
     pub fn all(value: Length) -> Self {
         Self {
-            top: value,
-            right: value,
-            bottom: value,
+            top: value.clone(),
+            right: value.clone(),
+            bottom: value.clone(),
             left: value,
         }
     }
 
     pub fn from_pair(vertical: Length, horizontal: Length) -> Self {
         Self {
-            top: vertical,
-            right: horizontal,
+            top: vertical.clone(),
+            right: horizontal.clone(),
             bottom: vertical,
             left: horizontal,
         }
@@ -122,11 +122,32 @@ pub enum Display {
     Block,
     Inline,
     InlineBlock,
+    ListItem,
     Flex,
     InlineFlex,
     Grid,
     InlineGrid,
+    Table,
+    InlineTable,
+    TableCaption,
+    TableHeaderGroup,
+    TableRowGroup,
+    TableFooterGroup,
+    TableRow,
+    TableCell,
+    TableColumn,
+    TableColumnGroup,
+    Contents,
     None,
+}
+
+impl Display {
+    pub fn is_inline_level(&self) -> bool {
+        matches!(self, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
+    }
+    pub fn is_table_internal(&self) -> bool {
+        matches!(self, Display::TableRow | Display::TableCell | Display::TableCaption | Display::TableHeaderGroup | Display::TableRowGroup | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup)
+    }
 }
 
 /// Position mode.
@@ -270,6 +291,12 @@ pub struct ComputedStyle {
     pub border_width: BoxSides,
     pub border_color: Color,
     pub border_style: String, // solid, dashed, dotted, none
+    pub border_radius: BoxSides,
+    pub outline_width: Length,
+    pub outline_color: Color,
+    pub outline_style: String,
+    pub outline_offset: Length,
+    pub aspect_ratio: Option<f32>,
     pub box_sizing: BoxSizing,
 
     // Colors & backgrounds
@@ -279,6 +306,7 @@ pub struct ComputedStyle {
     pub background_size: BackgroundSize,
     pub background_position: String,
     pub background_repeat: String,
+    pub box_shadow: Option<String>,
 
     // Text
     pub font_family: String,
@@ -313,10 +341,18 @@ pub struct ComputedStyle {
     pub grid_column: String,
     pub grid_row: String,
 
+    // Positioning
+    pub top: Length,
+    pub right: Length,
+    pub bottom: Length,
+    pub left: Length,
+
     // Visibility
     pub visibility: Visibility,
     pub opacity: f32,
     pub overflow: Overflow,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
 
     // Transforms
     pub transform: Transform,
@@ -332,6 +368,11 @@ pub struct ComputedStyle {
     pub float: String,
     pub clear: String,
     pub vertical_align: String,
+    pub list_style_type: String,
+    pub list_style_position: String,
+    pub object_fit: String,
+    pub border_collapse: String,
+    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -341,7 +382,7 @@ pub enum BoxSizing {
     BorderBox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum BackgroundSize {
     #[default]
     Auto,
@@ -403,6 +444,12 @@ impl Default for ComputedStyle {
             border_width: BoxSides::all(Length::Px(0.0)),
             border_color: Color::BLACK,
             border_style: "none".to_string(),
+            border_radius: BoxSides::all(Length::Px(0.0)),
+            outline_width: Length::Px(0.0),
+            outline_color: Color::BLACK,
+            outline_style: "none".to_string(),
+            outline_offset: Length::Px(0.0),
+            aspect_ratio: None,
             box_sizing: BoxSizing::ContentBox,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
@@ -410,6 +457,7 @@ impl Default for ComputedStyle {
             background_size: BackgroundSize::Auto,
             background_position: "0% 0%".to_string(),
             background_repeat: "repeat".to_string(),
+            box_shadow: None,
             font_family: "sans-serif".to_string(),
             font_size: Length::Px(16.0),
             font_weight: FontWeight::Normal,
@@ -437,9 +485,15 @@ impl Default for ComputedStyle {
             grid_column_gap: Length::Px(0.0),
             grid_column: "auto".to_string(),
             grid_row: "auto".to_string(),
+            top: Length::Auto,
+            right: Length::Auto,
+            bottom: Length::Auto,
+            left: Length::Auto,
             visibility: Visibility::Visible,
             opacity: 1.0,
             overflow: Overflow::Visible,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
             transform: Transform::None,
             transform_origin: "50% 50%".to_string(),
             transitions: Vec::new(),
@@ -449,6 +503,11 @@ impl Default for ComputedStyle {
             float: "none".to_string(),
             clear: "none".to_string(),
             vertical_align: "baseline".to_string(),
+            list_style_type: "disc".to_string(),
+            list_style_position: "outside".to_string(),
+            object_fit: "fill".to_string(),
+            border_collapse: "separate".to_string(),
+            content: None,
         }
     }
 }
@@ -573,14 +632,14 @@ fn inherit_style(child: &mut ComputedStyle, parent: &ComputedStyle) {
     // Inherited properties
     child.color = parent.color;
     child.font_family = parent.font_family.clone();
-    child.font_size = parent.font_size;
+    child.font_size = parent.font_size.clone();
     child.font_weight = parent.font_weight;
     child.font_style = parent.font_style.clone();
     child.text_align = parent.text_align;
-    child.line_height = parent.line_height;
+    child.line_height = parent.line_height.clone();
     child.visibility = parent.visibility;
-    child.letter_spacing = parent.letter_spacing;
-    child.word_spacing = parent.word_spacing;
+    child.letter_spacing = parent.letter_spacing.clone();
+    child.word_spacing = parent.word_spacing.clone();
     child.text_transform = parent.text_transform.clone();
     child.white_space = parent.white_space.clone();
 }
@@ -607,6 +666,32 @@ pub fn declaration_to_string(value: &DeclarationValue) -> String {
         DeclarationValue::Variable(v) => format!("var({})", v),
         DeclarationValue::Raw(s) => s.clone(),
     }
+}
+
+/// Split a shorthand value into tokens, keeping `url(...)` and `gradient(...)`
+/// intact even when they contain spaces or commas.
+fn split_background_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match c {
+            '"' | '\'' => {
+                if quote == Some(c) { quote = None; }
+                else if quote.is_none() { quote = Some(c); }
+                current.push(c);
+            }
+            '(' if quote.is_none() => { depth += 1; current.push(c); }
+            ')' if quote.is_none() => { depth -= 1; current.push(c); }
+            c if c.is_whitespace() && depth == 0 && quote.is_none() => {
+                if !current.is_empty() { out.push(std::mem::take(&mut current)); }
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.is_empty() { out.push(current); }
+    out
 }
 
 fn apply_declaration(
@@ -638,6 +723,16 @@ fn apply_declaration(
         }
         "position" => {
             style.position = parse_position(value);
+        }
+        "top" => style.top = value.as_length().unwrap_or(Length::Auto),
+        "right" => style.right = value.as_length().unwrap_or(Length::Auto),
+        "bottom" => style.bottom = value.as_length().unwrap_or(Length::Auto),
+        "left" => style.left = value.as_length().unwrap_or(Length::Auto),
+        "inset" => {
+            style.top = value.as_length().unwrap_or(Length::Auto);
+            style.right = style.top.clone();
+            style.bottom = style.top.clone();
+            style.left = style.top.clone();
         }
 
         // Box model
@@ -685,6 +780,54 @@ fn apply_declaration(
                         style.border_style = s.to_string();
                     }
                 }
+            } else if let Some(l) = value.as_length() {
+                style.border_width = BoxSides::all(l);
+            }
+        }
+        "border-radius" => {
+            style.border_radius = parse_border_radius(value);
+        }
+        "border-top-left-radius" => style.border_radius.top = value.as_length().unwrap_or(Length::Px(0.0)),
+        "border-top-right-radius" => style.border_radius.right = value.as_length().unwrap_or(Length::Px(0.0)),
+        "border-bottom-right-radius" => style.border_radius.bottom = value.as_length().unwrap_or(Length::Px(0.0)),
+        "border-bottom-left-radius" => style.border_radius.left = value.as_length().unwrap_or(Length::Px(0.0)),
+        "box-shadow" => {
+            style.box_shadow = Some(declaration_to_string(value));
+        }
+        "outline" => {
+            let str_val = declaration_to_string(value);
+            for token in split_background_tokens(&str_val) {
+                if let Some(c) = Color::parse(&token) {
+                    style.outline_color = c;
+                } else if matches!(token.as_str(), "none" | "solid" | "dashed" | "dotted") {
+                    style.outline_style = token.clone();
+                } else if let Some(l) = Length::parse(&token) {
+                    style.outline_width = l;
+                }
+            }
+            if str_val == "none" {
+                style.outline_width = Length::Px(0.0);
+                style.outline_style = "none".to_string();
+            }
+        }
+        "outline-width" => style.outline_width = value.as_length().unwrap_or(Length::Px(0.0)),
+        "outline-color" => {
+            if let Some(c) = value.as_color() { style.outline_color = c; }
+        }
+        "outline-style" => {
+            if let Some(s) = value.as_string() { style.outline_style = s.to_string(); }
+        }
+        "outline-offset" => style.outline_offset = value.as_length().unwrap_or(Length::Px(0.0)),
+        "aspect-ratio" => {
+            let str_val = declaration_to_string(value);
+            if let Some((a, b)) = str_val.split_once('/') {
+                let w = a.trim().parse::<f32>().ok();
+                let h = b.trim().parse::<f32>().ok();
+                if let (Some(w), Some(h)) = (w, h) {
+                    if h > 0.0 { style.aspect_ratio = Some(w / h); }
+                }
+            } else if let Ok(r) = str_val.parse::<f32>() {
+                if r > 0.0 { style.aspect_ratio = Some(r); }
             }
         }
         "box-sizing" => {
@@ -700,13 +843,48 @@ fn apply_declaration(
                 style.color = c;
             }
         }
-        "background" | "background-color" => {
+        "background-color" => {
             if let Some(c) = value.as_color() {
                 style.background_color = c;
             } else if let Some(s) = value.as_string() {
-                // Could be a color name or url()
                 if let Some(c) = Color::parse(s) {
                     style.background_color = c;
+                }
+            }
+        }
+        "background" => {
+            let str_val = declaration_to_string(value);
+            // Parse color, url(...), gradient, size/position/repeat tokens.
+            for token in split_background_tokens(&str_val) {
+                if let Some(c) = Color::parse(&token) {
+                    style.background_color = c;
+                } else if token.starts_with("url(") || token.contains("gradient(") {
+                    style.background_image = Some(token.clone());
+                } else if token == "cover" {
+                    style.background_size = BackgroundSize::Cover;
+                } else if token == "contain" {
+                    style.background_size = BackgroundSize::Contain;
+                } else if matches!(token.as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round") {
+                    style.background_repeat = token.clone();
+                } else if let Some(l) = Length::parse(&token) {
+                    style.background_position = format!("{} {}", l, l);
+                } else if token.contains('/') {
+                    let (pos, size) = token.split_once('/').unwrap();
+                    if !pos.trim().is_empty() {
+                        style.background_position = pos.trim().to_string();
+                    }
+                    let size = size.trim();
+                    if size == "cover" {
+                        style.background_size = BackgroundSize::Cover;
+                    } else if size == "contain" {
+                        style.background_size = BackgroundSize::Contain;
+                    } else {
+                        let parts: Vec<&str> = size.split_whitespace().collect();
+                        if let Some(w) = Length::parse(parts[0]) {
+                            let h = parts.get(1).and_then(|s| Length::parse(s)).unwrap_or(Length::Auto);
+                            style.background_size = BackgroundSize::Lengths(w, h);
+                        }
+                    }
                 }
             }
         }
@@ -715,15 +893,82 @@ fn apply_declaration(
                 style.background_image = Some(s.to_string());
             }
         }
+        "background-size" => {
+            let str_val = declaration_to_string(value);
+            let lower = str_val.to_lowercase();
+            if lower == "cover" {
+                style.background_size = BackgroundSize::Cover;
+            } else if lower == "contain" {
+                style.background_size = BackgroundSize::Contain;
+            } else if let DeclarationValue::LengthPair(w, h) = value {
+                style.background_size = BackgroundSize::Lengths(w.clone(), h.clone());
+            } else if let Some(l) = value.as_length() {
+                style.background_size = BackgroundSize::Lengths(l.clone(), Length::Auto);
+            }
+        }
+        "background-position" => {
+            style.background_position = declaration_to_string(value);
+        }
+        "background-repeat" => {
+            style.background_repeat = declaration_to_string(value);
+        }
 
         // Text
+        "font" => {
+            // Minimal shorthand: [style] [weight] size[/line-height] family
+            let str_val = declaration_to_string(value);
+            let mut parts = str_val.split_whitespace().peekable();
+            while let Some(part) = parts.next() {
+                match part.to_lowercase().as_str() {
+                    "italic" | "oblique" => style.font_style = part.to_string(),
+                    "bold" | "bolder" => style.font_weight = FontWeight::Bold,
+                    "normal" => {}
+                    _ => {
+                        if let Some(len) = Length::parse(part) {
+                            style.font_size = match len {
+                                Length::Em(v) => Length::Px(parent_font_px * v),
+                                Length::Rem(v) => Length::Px(root_font_size * v),
+                                Length::Percent(v) => Length::Px(parent_font_px * v / 100.0),
+                                other => other,
+                            };
+                            if let Some(lh) = part.split_once('/').map(|(_, l)| l) {
+                                if let Ok(n) = lh.parse::<f32>() {
+                                    style.line_height = Length::Em(n);
+                                } else if let Some(l) = Length::parse(lh) {
+                                    style.line_height = l;
+                                }
+                            }
+                        } else {
+                            let family: String = std::iter::once(part).chain(parts).collect::<Vec<_>>().join(" ");
+                            style.font_family = family;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         "font-family" => {
             if let Some(s) = value.as_string() {
                 style.font_family = s.to_string();
             }
         }
         "font-size" => {
-            if let Some(l) = value.as_length() {
+            let keyword_scale = match value.as_string() {
+                Some("xx-small") => Some(0.625),
+                Some("x-small") => Some(0.75),
+                Some("small") => Some(0.875),
+                Some("medium") => Some(1.0),
+                Some("large") => Some(1.125),
+                Some("x-large") => Some(1.5),
+                Some("xx-large") => Some(2.0),
+                Some("xxx-large") => Some(3.0),
+                Some("smaller") => Some(1.0 / 1.2),
+                Some("larger") => Some(1.2),
+                _ => None,
+            };
+            if let Some(scale) = keyword_scale {
+                style.font_size = Length::Px(parent_font_px * scale);
+            } else if let Some(l) = value.as_length() {
                 // Resolve em / rem / percent font sizes now so that
                 // inheritance cascades against the right base size.
                 style.font_size = match l {
@@ -753,7 +998,7 @@ fn apply_declaration(
         }
         "line-height" => {
             if let Some(l) = value.as_length() {
-                style.line_height = l;
+                style.line_height = l.clone();
             } else if let Some(n) = value.as_number() {
                 // Unitless line-height is a multiplier
                 style.line_height = Length::Em(n);
@@ -766,12 +1011,12 @@ fn apply_declaration(
         }
         "letter-spacing" => {
             if let Some(l) = value.as_length() {
-                style.letter_spacing = l;
+                style.letter_spacing = l.clone();
             }
         }
         "word-spacing" => {
             if let Some(l) = value.as_length() {
-                style.word_spacing = l;
+                style.word_spacing = l.clone();
             }
         }
         "text-transform" => {
@@ -888,13 +1133,13 @@ fn apply_declaration(
         }
         "grid-gap" | "gap" | "row-gap" => {
             if let Some(l) = value.as_length() {
-                style.grid_gap = l;
+                style.grid_gap = l.clone();
                 if decl.property == "gap" {
                     style.grid_column_gap = l;
                 }
             } else if let DeclarationValue::LengthPair(row, col) = value {
-                style.grid_gap = *row;
-                style.grid_column_gap = *col;
+                style.grid_gap = row.clone();
+                style.grid_column_gap = col.clone();
             }
         }
         "column-gap" | "grid-column-gap" => {
@@ -927,12 +1172,57 @@ fn apply_declaration(
             }
         }
         "overflow" => {
-            style.overflow = match keyword(value).as_deref() {
+            let ov = match keyword(value).as_deref() {
+                Some("hidden") => Overflow::Hidden,
+                Some("scroll") => Overflow::Scroll,
+                Some("auto") => Overflow::Auto,
+                _ => Overflow::Visible,
+            };
+            style.overflow = ov;
+            style.overflow_x = ov;
+            style.overflow_y = ov;
+        }
+        "overflow-x" => {
+            style.overflow_x = match keyword(value).as_deref() {
                 Some("hidden") => Overflow::Hidden,
                 Some("scroll") => Overflow::Scroll,
                 Some("auto") => Overflow::Auto,
                 _ => Overflow::Visible,
             }
+        }
+        "overflow-y" => {
+            style.overflow_y = match keyword(value).as_deref() {
+                Some("hidden") => Overflow::Hidden,
+                Some("scroll") => Overflow::Scroll,
+                Some("auto") => Overflow::Auto,
+                _ => Overflow::Visible,
+            }
+        }
+        "list-style-type" => {
+            if let Some(s) = keyword(value) { style.list_style_type = s; }
+        }
+        "list-style-position" => {
+            if let Some(s) = keyword(value) { style.list_style_position = s; }
+        }
+        "list-style" => {
+            if let Some(s) = value.as_string() {
+                if s.starts_with("inside") || s.starts_with("outside") {
+                    style.list_style_position = s.split_whitespace().next().unwrap().to_string();
+                } else if s != "none" {
+                    style.list_style_type = s.split_whitespace().next().unwrap().to_string();
+                } else {
+                    style.list_style_type = "none".to_string();
+                }
+            }
+        }
+        "object-fit" => {
+            if let Some(s) = keyword(value) { style.object_fit = s; }
+        }
+        "border-collapse" => {
+            if let Some(s) = keyword(value) { style.border_collapse = s; }
+        }
+        "content" => {
+            style.content = Some(declaration_to_string(value));
         }
 
         // Transforms
@@ -1056,10 +1346,22 @@ fn parse_display(value: &DeclarationValue) -> Display {
         Some("block") => Display::Block,
         Some("inline") => Display::Inline,
         Some("inline-block") => Display::InlineBlock,
+        Some("list-item") => Display::ListItem,
         Some("flex") => Display::Flex,
         Some("inline-flex") => Display::InlineFlex,
         Some("grid") => Display::Grid,
         Some("inline-grid") => Display::InlineGrid,
+        Some("table") => Display::Table,
+        Some("inline-table") => Display::InlineTable,
+        Some("table-caption") => Display::TableCaption,
+        Some("table-header-group") => Display::TableHeaderGroup,
+        Some("table-row-group") => Display::TableRowGroup,
+        Some("table-footer-group") => Display::TableFooterGroup,
+        Some("table-row") => Display::TableRow,
+        Some("table-cell") => Display::TableCell,
+        Some("table-column") => Display::TableColumn,
+        Some("table-column-group") => Display::TableColumnGroup,
+        Some("contents") => Display::Contents,
         Some("none") => Display::None,
         _ => Display::Block,
     }
@@ -1076,21 +1378,42 @@ fn parse_position(value: &DeclarationValue) -> Position {
 
 fn parse_box_sides(value: &DeclarationValue) -> BoxSides {
     match value {
-        DeclarationValue::Length(l) => BoxSides::all(*l),
-        DeclarationValue::LengthPair(a, b) => BoxSides::from_pair(*a, *b),
-        DeclarationValue::LengthQuad(t, r, b, l) => BoxSides::from_quad(*t, *r, *b, *l),
+        DeclarationValue::Length(l) => BoxSides::all(l.clone()),
+        DeclarationValue::LengthPair(a, b) => BoxSides::from_pair(a.clone(), b.clone()),
+        DeclarationValue::LengthQuad(t, r, b, l) => BoxSides::from_quad(t.clone(), r.clone(), b.clone(), l.clone()),
         DeclarationValue::List(items) => {
             let lengths: Vec<Length> = items
                 .iter()
                 .filter_map(|v| v.as_length())
                 .collect();
             match lengths.len() {
-                1 => BoxSides::all(lengths[0]),
-                2 => BoxSides::from_pair(lengths[0], lengths[1]),
-                4 => BoxSides::from_quad(lengths[0], lengths[1], lengths[2], lengths[3]),
+                1 => BoxSides::all(lengths[0].clone()),
+                2 => BoxSides::from_pair(lengths[0].clone(), lengths[1].clone()),
+                4 => BoxSides::from_quad(lengths[0].clone(), lengths[1].clone(), lengths[2].clone(), lengths[3].clone()),
                 _ => BoxSides::all(Length::Px(0.0)),
             }
         }
+        _ => BoxSides::all(Length::Px(0.0)),
+    }
+}
+
+/// Parse border-radius, supporting 1-4 values and slash-separated horizontal/vertical radii.
+fn parse_border_radius(value: &DeclarationValue) -> BoxSides {
+    fn from_list(items: &[DeclarationValue]) -> Option<BoxSides> {
+        let lengths: Vec<Length> = items.iter().filter_map(|v| v.as_length()).collect();
+        match lengths.len() {
+            1 => Some(BoxSides::all(lengths[0].clone())),
+            2 => Some(BoxSides::from_quad(lengths[0].clone(), lengths[1].clone(), lengths[0].clone(), lengths[1].clone())),
+            3 => Some(BoxSides::from_quad(lengths[0].clone(), lengths[1].clone(), lengths[2].clone(), lengths[1].clone())),
+            4 => Some(BoxSides::from_quad(lengths[0].clone(), lengths[1].clone(), lengths[2].clone(), lengths[3].clone())),
+            _ => None,
+        }
+    }
+    match value {
+        DeclarationValue::Length(l) => BoxSides::all(l.clone()),
+        DeclarationValue::LengthPair(a, b) => BoxSides::from_quad(a.clone(), b.clone(), a.clone(), b.clone()),
+        DeclarationValue::LengthQuad(a, b, c, d) => BoxSides::from_quad(a.clone(), b.clone(), c.clone(), d.clone()),
+        DeclarationValue::List(items) => from_list(items).unwrap_or_else(|| BoxSides::all(Length::Px(0.0))),
         _ => BoxSides::all(Length::Px(0.0)),
     }
 }
@@ -1364,9 +1687,14 @@ fn selector_matches(
             selector_matches(target, element, siblings, element_index)
                 && !selector_matches(inner, element, siblings, element_index)
         }
-        Selector::PseudoClass(inner, _pseudo) => {
-            // Pseudo-classes like :hover require state — always match for now
-            selector_matches(inner, element, siblings, element_index)
+        Selector::PseudoClass(inner, pseudo) => {
+            // State pseudo-classes (:hover, :focus, :active) are not active
+            // during normal matching. :hover is handled by the runtime hover system.
+            match pseudo.as_str() {
+                "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "visited" => false,
+                // Structural/other pseudo-classes we don't model: be permissive.
+                _ => selector_matches(inner, element, siblings, element_index),
+            }
         }
         _ => {
             // Attribute selectors and others handled in compound
@@ -1555,7 +1883,28 @@ fn simple_specificity(selector: &SimpleSelector) -> u32 {
 /// Returns `None` for unknown property names.
 pub fn style_property_value(style: &ComputedStyle, property: &str) -> Option<String> {
     let out = match property {
-        "display" => format!("{:?}", style.display).to_lowercase(),
+        "display" => match style.display {
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::ListItem => "list-item",
+            Display::Flex => "flex",
+            Display::InlineFlex => "inline-flex",
+            Display::Grid => "grid",
+            Display::InlineGrid => "inline-grid",
+            Display::Table => "table",
+            Display::InlineTable => "inline-table",
+            Display::TableCaption => "table-caption",
+            Display::TableHeaderGroup => "table-header-group",
+            Display::TableRowGroup => "table-row-group",
+            Display::TableFooterGroup => "table-footer-group",
+            Display::TableRow => "table-row",
+            Display::TableCell => "table-cell",
+            Display::TableColumn => "table-column",
+            Display::TableColumnGroup => "table-column-group",
+            Display::Contents => "contents",
+            Display::None => "none",
+        }.to_string(),
         "position" => format!("{:?}", style.position).to_lowercase(),
         "width" => style.width.to_string(),
         "height" => style.height.to_string(),
@@ -1914,4 +2263,84 @@ mod tests {
         );
         assert_eq!(style_property_value(&style, "not-a-prop"), None);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in user-agent stylesheet
+// ---------------------------------------------------------------------------
+
+/// Default styles for standard HTML elements, applied at the lowest cascade
+/// priority by the layout engine so that plain HTML renders sensibly even
+/// without an external stylesheet.
+pub fn ua_stylesheet() -> &'static str {
+    "
+    html, body { display: block; margin: 0; }
+    address, article, aside, blockquote, dd, details, dialog, div, dl, dt,
+    fieldset, figcaption, figure, footer, form, header, hgroup, main, nav,
+    pre, section, summary { display: block; }
+    h1 { font-size: 2em; font-weight: bold; margin: 0.67em 0; }
+    h2 { font-size: 1.5em; font-weight: bold; margin: 0.75em 0; }
+    h3 { font-size: 1.17em; font-weight: bold; margin: 0.83em 0; }
+    h4 { font-size: 1em; font-weight: bold; margin: 1em 0; }
+    h5 { font-size: 0.83em; font-weight: bold; margin: 1.33em 0; }
+    h6 { font-size: 0.67em; font-weight: bold; margin: 1.67em 0; }
+    p { margin: 1em 0; }
+    blockquote { margin: 1em 40px; }
+    dl, ul, ol, figure { margin: 1em 0; }
+    ul, ol { padding-left: 40px; }
+    ul { list-style-type: disc; }
+    ol { list-style-type: decimal; }
+    ul ul { list-style-type: circle; }
+    li { display: list-item; }
+    dd { margin-left: 40px; }
+    pre { font-family: monospace; white-space: pre; }
+    hr { height: 0; border: 1px solid #808080; margin: 0.5em 0; }
+    a { color: #0000ee; text-decoration: underline; }
+    b, strong { font-weight: bold; }
+    i, em, cite, dfn, var { font-style: italic; }
+    code, kbd, samp, tt, pre { font-family: monospace; }
+    small, sub, sup { font-size: 0.83em; }
+    mark { background-color: yellow; color: black; }
+    ins { text-decoration: underline; }
+    del, s, strike { text-decoration: line-through; }
+    legend { padding: 0 2px; }
+    fieldset { border: 2px solid #c0c0c0; padding: 8px; margin: 4px 2px; }
+    dialog { border: 2px solid #808080; background-color: white; padding: 12px; }
+    summary { display: list-item; font-weight: bold; }
+    table { display: table; border-collapse: separate; }
+    caption { display: table-caption; text-align: center; }
+    thead { display: table-header-group; }
+    tbody, tfoot { display: table-row-group; }
+    tr { display: table-row; }
+    th, td { display: table-cell; padding: 2px 6px; }
+    th { font-weight: bold; text-align: center; }
+    a, abbr, acronym, b, bdi, bdo, big, cite, code, data, del, dfn, em, i,
+    kbd, mark, q, rp, rt, ruby, s, samp, small, span, strong, sub, sup,
+    time, tt, u, var, wbr, br { display: inline; }
+    img, svg, video, canvas, iframe, embed, object { display: inline-block; }
+    video { background-color: #000000; }
+    button, input, select, textarea, meter, progress { display: inline-block; }
+    button, input, select, textarea {
+        border: 2px solid #767676;
+        background-color: #efefef;
+        color: #000000;
+        padding: 2px 4px;
+    }
+    button { padding: 2px 10px; }
+    textarea { padding: 4px; }
+    progress { border: 1px solid #808080; background-color: #efefef; }
+    meter { border: 1px solid #808080; background-color: #efefef; }
+    label { display: inline; }
+    audio:not([controls]) { display: none; }
+    head, title, meta, link, base, style, script, template, option, optgroup,
+    datalist, source, track, param, area, col, colgroup { display: none; }
+    [hidden] { display: none; }
+    "
+}
+
+/// Lazily parsed UA stylesheet for reuse across layouts.
+pub(crate) fn ua_stylesheet_parsed() -> &'static StyleSheet {
+    use std::sync::OnceLock;
+    static SHEET: OnceLock<StyleSheet> = OnceLock::new();
+    SHEET.get_or_init(|| parser::StyleSheet::parse(ua_stylesheet()))
 }

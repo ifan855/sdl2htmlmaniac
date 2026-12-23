@@ -154,7 +154,7 @@ impl DeclarationValue {
 
     pub fn as_length(&self) -> Option<Length> {
         match self {
-            DeclarationValue::Length(l) => Some(*l),
+            DeclarationValue::Length(l) => Some(l.clone()),
             _ => None,
         }
     }
@@ -847,7 +847,7 @@ pub fn parse_declaration_value(s: &str) -> DeclarationValue {
                         DeclarationValue::Length(b),
                     ) = (&values[0], &values[1])
                     {
-                        return DeclarationValue::LengthPair(*a, *b);
+                        return DeclarationValue::LengthPair(a.clone(), b.clone());
                     }
                 }
                 4 => {
@@ -858,7 +858,7 @@ pub fn parse_declaration_value(s: &str) -> DeclarationValue {
                         DeclarationValue::Length(d),
                     ] = &values[..]
                     {
-                        return DeclarationValue::LengthQuad(*a, *b, *c, *d);
+                        return DeclarationValue::LengthQuad(a.clone(), b.clone(), c.clone(), d.clone());
                     }
                 }
                 _ => {}

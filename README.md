@@ -15,7 +15,7 @@ Linux is the primary development target. macOS and Windows code paths are presen
 - SDL2 rendering for backgrounds, borders, and text (with `text-transform`, letter/word spacing, and `overflow` clipping).
 - System font discovery and glyph rendering with `fontdue`; no online fonts.
 - A JSON-based IPC protocol and the `shm-cli` utility. Commands are applied to the live page.
-- Command-based event listeners: register a command that runs when an element is clicked — no JavaScript.
+- Command-based event listeners: register a command that runs when an element receives an event — no JavaScript. The runtime emits mouse/pointer-style events (see below) and dispatches them by real CSS selector matching.
 - Minimal built-in UA defaults (heading sizes, paragraph margins, `b`/`strong`/`i`/`em`).
 - A `--screenshot` mode that renders one frame to a BMP file, for headless use and CI.
 
@@ -74,10 +74,13 @@ cargo run --bin shm-cli -- <pid> get-rect '#myid'
 cargo run --bin shm-cli -- <pid> set-attr '#myid' data-state active
 cargo run --bin shm-cli -- <pid> navigate other-page.html
 cargo run --bin shm-cli -- <pid> listen '.box' click set-style '.box' background-color gold
+cargo run --bin shm-cli -- <pid> listen '.box' mouseenter set-style '.box' background-color gold
 cargo run --bin shm-cli -- <pid> remove-listener '.box' click
 ```
 
-`listen` registers a command that runs whenever the element matching the selector is clicked — with real selector matching (ids, classes, tag names, compounds).
+`listen` registers a command that runs whenever the element matching the selector receives the named event — with real selector matching (ids, classes, tag names, compounds).
+
+Supported runtime events (dispatched to listeners): `click`, `dblclick`, `mousedown`, `mouseup`, `mousemove`, `mouseenter`, `mouseleave`, `mouseover`, `mouseout`, `wheel`, `contextmenu`, `dragstart`, `drag`, `dragend`, `focus`, `blur`. CSS `:hover`, `:active`, and `:focus` pseudo-class rules are also applied by the runtime.
 
 On Unix, the IPC name is `/tmp/shm-<pid>.sock`. Windows uses a named pipe derived from the PID.
 
@@ -95,7 +98,9 @@ The suite covers CSS value parsing (colors, lengths, times, easings, transforms)
 - No browser scrollbars.
 - HTML and CSS support is intentionally scoped; this is not a full browser.
 - Inline (`<span>`) content flows as its own line rather than wrapping around block siblings.
+- Block layout has simplified margin collapsing (adjacent positive vertical margins collapse); not full CSS margin-collapsing semantics.
 - `opacity` applies to the element's own painting, not to its subtree.
+- Event model is simplified (no capture/bubble phases, no full pointer event spec).
 - Windows and macOS support still needs validation.
 
 ## License
