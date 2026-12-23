@@ -1,5 +1,6 @@
-// IPC module — Unix domain socket server (Linux/macOS) / named pipe (Windows)
-// for real-time communication with the renderer.
+// IPC module — cross-platform local socket server.
+// Linux/macOS: Unix domain socket at /tmp/shm-<pid>.sock
+// Windows: Named pipe
 //
 // Protocol: JSON messages, newline-delimited.
 
@@ -63,11 +64,11 @@ pub enum Response {
     },
 }
 
-/// Get the platform-appropriate socket path for a given PID.
-pub fn socket_path_for_pid(pid: u32) -> String {
+/// Get the platform-appropriate socket/pipe name for a given PID.
+pub fn socket_name_for_pid(pid: u32) -> String {
     #[cfg(target_os = "windows")]
     {
-        format!("\\\\.\\pipe\\shm-{}", pid)
+        format!("shm-{}", pid)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -75,30 +76,30 @@ pub fn socket_path_for_pid(pid: u32) -> String {
     }
 }
 
-/// The IPC server — listens on a socket and dispatches commands.
+/// The IPC server — listens on a local socket and dispatches commands.
 pub struct IpcServer {
-    socket_path: String,
+    name: String,
 }
 
 impl IpcServer {
     pub fn new(pid: u32) -> Self {
         Self {
-            socket_path: socket_path_for_pid(pid),
+            name: socket_name_for_pid(pid),
         }
     }
 
-    pub fn socket_path(&self) -> &str {
-        &self.socket_path
+    pub fn socket_name(&self) -> &str {
+        &self.name
     }
 
     /// Start listening for connections in a background thread.
     /// Returns a receiver for incoming commands.
     pub fn start(self) -> std::sync::mpsc::Receiver<Command> {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        let socket_path = self.socket_path.clone();
+        let name = self.name.clone();
 
         std::thread::spawn(move || {
-            listener_loop(socket_path, cmd_tx);
+            listener_loop(name, cmd_tx);
         });
 
         cmd_rx
@@ -106,51 +107,41 @@ impl IpcServer {
 }
 
 /// The listener loop — accepts connections and reads commands.
-#[cfg(unix)]
-fn listener_loop(socket_path: String, cmd_tx: std::sync::mpsc::Sender<Command>) {
-    use std::os::unix::net::UnixListener;
+fn listener_loop(name: String, cmd_tx: std::sync::mpsc::Sender<Command>) {
+    use interprocess::local_socket::prelude::*;
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions};
 
-    // Remove old socket file if it exists
-    let _ = std::fs::remove_file(&socket_path);
-
-    let listener = match UnixListener::bind(&socket_path) {
-        Ok(l) => l,
+    let display_name = name.clone();
+    let ns_name = match name.to_ns_name::<GenericNamespaced>() {
+        Ok(n) => n,
         Err(e) => {
-            eprintln!("Failed to bind IPC socket {}: {}", socket_path, e);
+            eprintln!("Invalid socket name '{}': {}", display_name, e);
             return;
         }
     };
 
-    println!("IPC server listening on {}", socket_path);
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                let cmd_tx = cmd_tx.clone();
-                std::thread::spawn(move || handle_connection(stream, cmd_tx));
-            }
-            Err(e) => {
-                eprintln!("Accept error: {}", e);
-            }
+    let listener = match ListenerOptions::new().name(ns_name).create_sync() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Failed to create IPC listener on '{}': {}", display_name, e);
+            return;
         }
+    };
+
+    println!("IPC server listening on {}", display_name);
+
+    for conn in listener.incoming().filter_map(|c| c.ok()) {
+        let cmd_tx = cmd_tx.clone();
+        std::thread::spawn(move || handle_connection(conn, cmd_tx));
     }
 }
 
-#[cfg(windows)]
-fn listener_loop(socket_path: String, cmd_tx: std::sync::mpsc::Sender<Command>) {
-    // Windows named pipes require a different approach.
-    // For now, fall back to a TCP socket on loopback.
-    eprintln!("Windows named pipe IPC not yet implemented. Use Unix socket on Linux/macOS.");
-    let _ = (socket_path, cmd_tx);
-}
-
 /// Handle a single client connection.
-#[cfg(unix)]
-fn handle_connection(
-    stream: std::os::unix::net::UnixStream,
-    cmd_tx: std::sync::mpsc::Sender<Command>,
-) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+fn handle_connection<S>(stream: S, cmd_tx: std::sync::mpsc::Sender<Command>)
+where
+    S: interprocess::local_socket::traits::Stream + Send + 'static,
+{
+    let mut reader = BufReader::new(stream);
     let mut line = String::new();
 
     loop {
@@ -181,22 +172,17 @@ fn handle_connection(
     }
 }
 
-#[cfg(windows)]
-fn handle_connection(
-    _stream: std::net::TcpStream,
-    _cmd_tx: std::sync::mpsc::Sender<Command>,
-) {
-    // Not implemented for Windows yet
-}
+/// Connect to a running renderer and send a command, returning the response.
+pub fn send_command(name: &str, command: &Command) -> anyhow::Result<Response> {
+    use interprocess::local_socket::prelude::*;
+    use interprocess::local_socket::{ConnectOptions, GenericNamespaced};
 
-/// Connect to a running renderer and send a command.
-#[cfg(unix)]
-pub fn send_command(socket_path: &str, command: &Command) -> anyhow::Result<Response> {
-    use std::os::unix::net::UnixStream;
+    let ns_name = name.to_ns_name::<GenericNamespaced>()?;
+    let stream = ConnectOptions::new().name(ns_name).connect_sync()?;
 
-    let stream = UnixStream::connect(socket_path)?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
+    // &Stream implements Read + Write
+    let mut reader = BufReader::new(&stream);
+    let mut writer = &stream;
 
     let json = serde_json::to_string(command)?;
     writeln!(writer, "{}", json)?;
@@ -206,9 +192,4 @@ pub fn send_command(socket_path: &str, command: &Command) -> anyhow::Result<Resp
     reader.read_line(&mut line)?;
     let response: Response = serde_json::from_str(line.trim())?;
     Ok(response)
-}
-
-#[cfg(windows)]
-pub fn send_command(_socket_path: &str, _command: &Command) -> anyhow::Result<Response> {
-    anyhow::bail!("Windows IPC not yet implemented")
 }

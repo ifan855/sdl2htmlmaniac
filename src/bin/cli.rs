@@ -1,5 +1,5 @@
 use anyhow::Result;
-use sdl2htmlmaniac::ipc::{send_command, socket_path_for_pid, Command, Response};
+use sdl2htmlmaniac::ipc::{send_command, socket_name_for_pid, Command, Response};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -26,7 +26,7 @@ fn main() -> Result<()> {
     }
 
     let pid: u32 = args[1].parse()?;
-    let socket_path = socket_path_for_pid(pid);
+    let socket_path = socket_name_for_pid(pid);
     let subcommand = args.get(2).map(|s| s.as_str()).unwrap_or("");
 
     let command = match subcommand {

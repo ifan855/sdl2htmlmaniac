@@ -39,7 +39,7 @@ fn main() -> Result<()> {
 
     let pid = std::process::id();
     let ipc_server = IpcServer::new(pid);
-    let socket_path = ipc_server.socket_path().to_string();
+    let socket_path = ipc_server.socket_name().to_string();
     let cmd_receiver = ipc_server.start();
     println!("IPC socket: {}", socket_path);
 
@@ -71,7 +71,7 @@ fn main() -> Result<()> {
         }
 
         let mut renderer = render::Renderer::new(&mut canvas);
-        renderer.render(&layout_tree);
+        renderer.render(&layout_tree, &ctx);
 
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
@@ -155,7 +155,7 @@ fn run_demo() -> Result<()> {
 
     let pid = std::process::id();
     let ipc_server = IpcServer::new(pid);
-    let socket_path = ipc_server.socket_path().to_string();
+    let socket_path = ipc_server.socket_name().to_string();
     let _cmd_receiver = ipc_server.start();
     println!("IPC socket: {}", socket_path);
 
@@ -183,7 +183,7 @@ fn run_demo() -> Result<()> {
         }
 
         let mut renderer = render::Renderer::new(&mut canvas);
-        renderer.render(&layout_tree);
+        renderer.render(&layout_tree, &ctx);
 
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
