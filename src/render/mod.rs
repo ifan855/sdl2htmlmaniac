@@ -317,7 +317,7 @@ fn render_box(
                     );
                     if has_effects {
                         if let Ok(buffer) = tc.read_pixels(
-                            Some(SdlRect::new(0, 0, w as i32, h as i32)),
+                            Some(SdlRect::new(0, 0, w, h)),
                             PixelFormatEnum::ABGR8888,
                         ) {
                             captured = Some(buffer);
