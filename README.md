@@ -10,7 +10,9 @@ Linux is the primary development target. macOS and Windows code paths are presen
 - CSS parsing for selectors, declarations, inline `<style>` blocks, and stylesheet files.
 - CSS custom properties and inheritance.
 - Box model, block layout, flexbox, and CSS Grid layout (with implicit rows and content-sized tracks).
-- Auto heights from text content, with word wrapping.
+- Auto heights from text content, with word wrapping. `line-height: normal` is
+  derived from the real font metrics (ascent, descent, line gap), so a tall
+  system font never makes lines collide.
 - `@keyframes` animations and transitions that run live on the rendered page.
 - SDL2 rendering for backgrounds, borders, and text (with `text-transform`, letter/word spacing, and `overflow` clipping).
 - CSS effects: `filter` (blur, brightness, contrast, grayscale, sepia, invert, saturate, hue-rotate, drop-shadow), `backdrop-filter`, `clip-path` (inset, circle, ellipse, polygon), raster `mask-image`, `mix-blend-mode`, and decorated text lines (`text-decoration-style`, `-color`, `-thickness`, `text-underline-offset`).
@@ -22,6 +24,11 @@ Linux is the primary development target. macOS and Windows code paths are presen
 - Minimal built-in UA defaults (heading sizes, paragraph margins, `b`/`strong`/`i`/`em`).
 - No-JavaScript form and media controls: checkbox/radio toggling, text inputs, `<select>` cycling through its options on click, and placeholder frames for `<audio>`, `<iframe>`, `<embed>` and `<object>`.
 - A `--screenshot` mode that renders one frame to a BMP file, for headless use and CI.
+- Accelerated drawing: the window asks SDL for a hardware renderer with vsync
+  (falling back to the default backend), the loop sleeps only what is left of a
+  60 Hz frame, and rasterised text lines are cached as GPU textures, so repeated
+  frames (hover transitions, running animations) only blit instead of
+  re-rasterising every glyph.
 
 ## Requirements
 
@@ -47,6 +54,11 @@ Start the built-in demo:
 ```sh
 cargo run --bin sdl2htmlmaniac -- --demo
 ```
+
+`--demo` opens the feature tour in `assets/demo.html` (embedded into the binary
+at build time): flexbox, grid, multi-column text, gradients, radius, shadows,
+filters, backdrop blur, blend modes, clip paths, transforms, transitions,
+`@keyframes`, tables, forms and inline SVG. Edit that file to change the demo.
 
 Render an HTML file, optionally with an additional CSS file:
 

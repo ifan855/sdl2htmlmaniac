@@ -19,7 +19,7 @@ use crate::css::{
 use crate::html;
 use crate::layout::replaced::current_video_frame;
 use crate::layout::{LayoutBox, LayoutContext, PixelRect};
-use crate::render::font::FontManager;
+use crate::render::font::{FontManager, TextCache, TextKey};
 
 /// The renderer draws a LayoutBox tree onto an SDL2 canvas.
 ///
@@ -30,6 +30,9 @@ pub struct Renderer<'a> {
     canvas: &'a mut Canvas<Window>,
     fonts: FontManager,
     texture_creator: TextureCreator<WindowContext>,
+    /// Rasterised text lines reused across frames; without it every line was
+    /// re-rasterised and re-uploaded on every frame.
+    text_cache: TextCache,
 }
 
 impl<'a> Renderer<'a> {
@@ -39,16 +42,30 @@ impl<'a> Renderer<'a> {
             canvas,
             fonts: FontManager::new(),
             texture_creator,
+            text_cache: TextCache::new(),
         }
     }
 
     /// Register an `@font-face` source for the document's fonts.
     pub fn register_font_face(&mut self, family: &str, data: Vec<u8>) {
         self.fonts.register_font(family, data);
+        // A different face may now sit behind the same family name, so any text
+        // rasterised with the previous one is stale.
+        self.text_cache.clear();
     }
 
-    /// Render the entire layout tree.
+    /// Render the entire layout tree and show it.
     pub fn render(&mut self, root: &LayoutBox, ctx: &LayoutContext, scroll_y: f32) {
+        self.draw(root, ctx, scroll_y);
+        self.canvas.present();
+    }
+
+    /// Paint a frame without presenting it.
+    ///
+    /// `--screenshot` reads the backbuffer right after this: presenting first
+    /// would hand the finished frame to the display and leave the buffer we can
+    /// still read in an undefined state on accelerated backends.
+    pub fn draw(&mut self, root: &LayoutBox, ctx: &LayoutContext, scroll_y: f32) {
         let bg = root.style.background_color;
         if bg.a > 0.0 {
             self.canvas.set_draw_color(bg.to_sdl2_color());
@@ -60,6 +77,7 @@ impl<'a> Renderer<'a> {
             self.canvas,
             &self.texture_creator,
             &mut self.fonts,
+            &mut self.text_cache,
             root,
             ctx,
             0.0,
@@ -94,8 +112,6 @@ impl<'a> Renderer<'a> {
                 thumb_h as u32,
             ));
         }
-
-        self.canvas.present();
     }
 }
 
@@ -264,6 +280,7 @@ fn render_box(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
     fonts: &mut FontManager,
+    text_cache: &mut TextCache,
     layout_box: &LayoutBox,
     ctx: &LayoutContext,
     ox: f32,
@@ -280,7 +297,7 @@ fn render_box(
             let x = rect.origin.x + ox;
             let y = rect.origin.y + oy;
             draw_text_run(
-                canvas, textures, fonts, text, style, rect.width(), rect.height(),
+                canvas, textures, fonts, text_cache, text, style, rect.width(), rect.height(),
                 x, y, 1.0, ctx,
             );
         }
@@ -313,7 +330,8 @@ fn render_box(
                     tc.set_draw_color(SdlColor::RGBA(0, 0, 0, 0));
                     tc.clear();
                     render_box_flat(
-                        tc, textures, fonts, layout_box, ctx, local_ox, local_oy, scroll_y,
+                        tc, textures, fonts, text_cache, layout_box, ctx, local_ox, local_oy,
+                        scroll_y,
                     );
                     if has_effects {
                         if let Ok(buffer) = tc.read_pixels(
@@ -384,7 +402,9 @@ fn render_box(
         }
     }
 
-    render_box_flat(canvas, textures, fonts, layout_box, ctx, ox, oy, scroll_y);
+    render_box_flat(
+        canvas, textures, fonts, text_cache, layout_box, ctx, ox, oy, scroll_y,
+    );
 }
 
 /// Paint the box without additional transform/opacity compositing.
@@ -392,6 +412,7 @@ fn render_box_flat(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
     fonts: &mut FontManager,
+    text_cache: &mut TextCache,
     layout_box: &LayoutBox,
     ctx: &LayoutContext,
     ox: f32,
@@ -488,8 +509,8 @@ fn render_box_flat(
             _ => content.origin.x + ox - 24.0,
         };
         draw_text_run(
-            canvas, textures, fonts, marker, style, 30.0, rect.height().max(font_px * 1.2),
-            marker_x, content.origin.y + oy, opacity, ctx,
+            canvas, textures, fonts, text_cache, marker, style, 30.0,
+            rect.height().max(font_px * 1.2), marker_x, content.origin.y + oy, opacity, ctx,
         );
     }
 
@@ -540,6 +561,7 @@ fn render_box_flat(
             canvas,
             textures,
             fonts,
+            text_cache,
             text,
             &text_style,
             content.width(),
@@ -558,7 +580,7 @@ fn render_box_flat(
         let text = html::direct_text(&layout_box.element);
         if !text.trim().is_empty() {
             draw_text_run(
-                canvas, textures, fonts, &text, style,
+                canvas, textures, fonts, text_cache, &text, style,
                 layout_box.content_rect(ctx).width(),
                 layout_box.content_rect(ctx).height(),
                 layout_box.content_rect(ctx).origin.x + ox,
@@ -581,12 +603,16 @@ fn render_box_flat(
     }
     for child in &children {
         if child.style.z_index < 0 {
-            render_box(canvas, textures, fonts, child, ctx, ox, child_oy, scroll_y);
+            render_box(
+                canvas, textures, fonts, text_cache, child, ctx, ox, child_oy, scroll_y,
+            );
         }
     }
     for child in &children {
         if child.style.z_index >= 0 {
-            render_box(canvas, textures, fonts, child, ctx, ox, child_oy, scroll_y);
+            render_box(
+                canvas, textures, fonts, text_cache, child, ctx, ox, child_oy, scroll_y,
+            );
         }
     }
     canvas.set_clip_rect(previous_clip);
@@ -1305,6 +1331,7 @@ fn draw_text_run(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
     fonts: &mut FontManager,
+    text_cache: &mut TextCache,
     text: &str,
     style: &crate::css::ComputedStyle,
     max_width: f32,
@@ -1328,6 +1355,7 @@ fn draw_text_run(
                 canvas,
                 textures,
                 fonts,
+                text_cache,
                 text,
                 &shadow_style,
                 max_width,
@@ -1379,18 +1407,40 @@ fn draw_text_run(
         Length::Px(v) if *v > 0.0 => *v,
         Length::Em(v) if *v > 0.0 => *v * font_size_px,
         Length::Percent(v) if *v > 0.0 => *v * font_size_px / 100.0,
-        _ => font_size_px * 1.2,
+        // Same metrics-based `normal` the layout engine used, so a multi-line
+        // run here wraps onto the same rhythm the boxes were measured with.
+        _ => font::normal_line_height(
+            &style.font_family,
+            style.font_weight,
+            &style.font_style,
+            font_size_px,
+        ),
     };
-    let Some(font_face) = fonts.get(&style.font_family, style.font_weight, &style.font_style) else {
+    // The face decides how tall the ink really is: its own ascent/descent, not a
+    // hardcoded 1.2em. That keeps tall system fonts from drawing over each
+    // other, and positions the `line-height` leading consistently.
+    let Some(ink_height) = fonts
+        .get(&style.font_family, style.font_weight, &style.font_style)
+        .map(|face| {
+            face.font
+                .horizontal_line_metrics(font_size_px)
+                .map(|m| (m.ascent - m.descent).max(font_size_px * 1.2))
+                .unwrap_or(font_size_px * 1.2)
+        })
+    else {
         return;
     };
-    let color = apply_opacity(style.color, opacity);
-    let sdl_color = color.to_sdl2_color();
+    // Opacity rides on the texture's alpha modulation instead of being baked
+    // into the rasterised pixels, so a fading element keeps hitting the same
+    // cached texture instead of creating a new one every frame.
+    let ink_color = style.color;
+    let sdl_color = apply_opacity(style.color, opacity).to_sdl2_color();
+    let alpha_mod = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     // When the line box is taller than the glyphs (e.g. `line-height: 1.7`),
     // centre the single line in it instead of hugging the top edge.
     let line_shaped = box_height > font_size_px && box_height <= font_size_px * 3.0;
     let half_leading = if lines.len() == 1 && line_shaped {
-        ((box_height - font_size_px * 1.2) / 2.0).max(0.0)
+        ((box_height - ink_height) / 2.0).max(0.0)
     } else {
         0.0
     };
@@ -1399,13 +1449,25 @@ fn draw_text_run(
             continue;
         }
         let line_y = y + half_leading + i as f32 * line_height;
-        if let Some(surface) = font::render_text_surface(
-            font_face, line, font_size_px, color, letter_spacing, word_spacing,
-        ) {
-            let dest = SdlRect::new(x as i32, line_y as i32, surface.width(), surface.height());
-            if let Ok(mut texture) = textures.create_texture_from_surface(&surface) {
+        let key = TextKey::new(
+            line, style, font_size_px, ink_color, letter_spacing, word_spacing,
+        );
+        // Rasterise + upload only on a miss; repeat frames are a single blit.
+        if text_cache.get(&key).is_none() {
+            if let Some(face) = fonts.get(&style.font_family, style.font_weight, &style.font_style) {
+                if let Some(surface) = font::render_text_surface(
+                    face, line, font_size_px, ink_color, letter_spacing, word_spacing,
+                ) {
+                    text_cache.insert(textures, key.clone(), &surface);
+                }
+            }
+        }
+        if let Some(texture) = text_cache.get(&key) {
+            if let Ok(query) = texture.query() {
                 texture.set_blend_mode(BlendMode::Blend);
-                let _ = canvas.copy(&texture, None, dest);
+                let _ = texture.set_alpha_mod(alpha_mod);
+                let dest = SdlRect::new(x as i32, line_y as i32, query.width, query.height);
+                let _ = canvas.copy(texture, None, dest);
             }
         }
         let w = font::measure_line(line, &opts);
@@ -1653,18 +1715,44 @@ pub fn create_window(
     height: u32,
 ) -> Result<Canvas<Window>, String> {
     let video = sdl_context.video()?;
-    let window = video
-        .window(title, width, height)
-        .position_centered()
-        .resizable()
+    let make_window = || -> Result<Window, String> {
+        video
+            .window(title, width, height)
+            .position_centered()
+            .resizable()
+            .build()
+            .map_err(|e| e.to_string())
+    };
+
+    // Preferred path: an explicitly accelerated backend (OpenGL / Direct3D /
+    // Metal underneath SDL) presenting in step with the display refresh. Vsync
+    // is what makes hover transitions look smooth instead of torn and juddery.
+    let window = make_window()?;
+    match window
+        .into_canvas()
+        .accelerated()
+        .present_vsync()
+        .target_texture()
         .build()
-        .map_err(|e| e.to_string())?;
-    let canvas = window
+    {
+        Ok(canvas) => return Ok(canvas),
+        Err(err) => {
+            // `into_canvas` consumed the window, so it has to be rebuilt.
+            eprintln!(
+                "note: hardware-accelerated renderer unavailable ({}), using SDL's default backend",
+                err
+            );
+        }
+    }
+
+    // Fallback: whatever backend SDL picks by default, still with
+    // `target_texture` for the transform/opacity/effect compositing passes.
+    let window = make_window()?;
+    window
         .into_canvas()
         .target_texture()
         .build()
-        .map_err(|e| e.to_string())?;
-    Ok(canvas)
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------

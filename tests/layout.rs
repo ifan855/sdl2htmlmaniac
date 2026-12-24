@@ -212,3 +212,161 @@ fn inherited_color_cascades() {
     let c = find(&root, "c");
     assert_eq!(c.style.color, sdl2htmlmaniac::css::Color::rgb(10, 20, 30));
 }
+
+// ---------------------------------------------------------------------------
+// Spacing regressions: the engine used to butt boxes and text against each
+// other ("as if they had a negative margin").
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inline_block_margins_space_boxes_apart() {
+    let root = layout_of(
+        "<body><div id='row'>\
+           <span id='a' class='c' style='display: inline-block; width: 50px; height: 40px'>a</span>\
+           <span id='b' class='c' style='display: inline-block; width: 50px; height: 40px'>b</span>\
+         </div></body>",
+        ".c { margin: 0 12px; }",
+    );
+    let a = find(&root, "a");
+    let b = find(&root, "b");
+    // a's right margin (12) plus b's left margin (12) must both be paid.
+    let gap = b.rect.origin.x - (a.rect.origin.x + a.rect.width());
+    assert!(
+        (gap - 24.0).abs() < 1.0,
+        "inline-block margins keep boxes apart, gap = {}",
+        gap
+    );
+}
+
+#[test]
+fn inline_block_top_margin_pushes_the_box_down() {
+    let root = layout_of(
+        "<body><div id='row'>\
+           <span id='a' style='display: inline-block; width: 40px; height: 30px; margin-top: 10px'>a</span>\
+         </div></body>",
+        "",
+    );
+    let row = find(&root, "row");
+    let a = find(&root, "a");
+    let offset = a.rect.origin.y - row.rect.origin.y;
+    assert!(offset >= 9.0, "inline-block honours margin-top, got {}", offset);
+}
+
+#[test]
+fn text_after_a_block_keeps_the_block_bottom_margin() {
+    let root = layout_of(
+        "<body><div id='wrap'>\
+           <div id='head' style='height: 20px; margin-bottom: 30px'></div>trailing text\
+         </div></body>",
+        "",
+    );
+    let head = find(&root, "head");
+    let wrap = find(&root, "wrap");
+    let text_box = wrap
+        .children
+        .iter()
+        .find(|c| c.anonymous && c.text_run.is_some())
+        .expect("the trailing text became an anonymous line box");
+    let gap = text_box.rect.origin.y - (head.rect.origin.y + head.rect.height());
+    assert!(
+        (gap - 30.0).abs() < 1.0,
+        "text starts after the block's bottom margin, gap = {}",
+        gap
+    );
+}
+
+#[test]
+fn paragraphs_keep_their_ua_margins() {
+    let root = layout_of("<body><p id='a'>one</p><p id='b'>two</p></body>", "");
+    let a = find(&root, "a");
+    let b = find(&root, "b");
+    let gap = b.rect.origin.y - (a.rect.origin.y + a.rect.height());
+    // `p { margin: 1em 0 }` collapses to a single 1em gap at the default size.
+    assert!(gap >= 15.0, "paragraphs are separated by ~1em, gap = {}", gap);
+}
+
+#[test]
+fn line_boxes_cover_the_font() {
+    let root = layout_of(
+        "<body><p id='t' style='font-size: 20px'>Hxg</p></body>",
+        "",
+    );
+    let t = find(&root, "t");
+    assert!(
+        t.rect.height() >= 20.0,
+        "a line box is never shorter than the font size, got {}",
+        t.rect.height()
+    );
+}
+
+#[test]
+fn explicit_line_height_is_honoured() {
+    let normal = layout_of("<body><p id='t'>one line</p></body>", "");
+    let loose = layout_of(
+        "<body><p id='t' style='line-height: 3'>one line</p></body>",
+        "",
+    );
+    let n = find(&normal, "t").rect.height();
+    let l = find(&loose, "t").rect.height();
+    assert!(
+        l > n * 2.0,
+        "line-height: 3 triples the line box: {} vs {}",
+        l,
+        n
+    );
+}
+
+#[test]
+fn demo_document_lays_out() {
+    let source = include_str!("../assets/demo.html");
+    let dom = html::parse_html(source);
+    let start = source.find("<style>").expect("demo has a style block") + "<style>".len();
+    let end = source[start..].find("</style>").expect("style block closes") + start;
+    let sheets = vec![StyleSheet::parse(&source[start..end])];
+    assert!(
+        !sheets[0].rules.is_empty(),
+        "demo stylesheet produced rules"
+    );
+    let ctx = LayoutContext {
+        viewport_width: 1280.0,
+        viewport_height: 900.0,
+        root_font_size: 16.0,
+        ..Default::default()
+    };
+    let root = layout_document(&dom.document, &sheets, &ctx);
+    assert!(
+        root.rect.height() > 500.0,
+        "demo page is tall, got {}",
+        root.rect.height()
+    );
+}
+
+#[test]
+fn auto_margins_centre_a_block() {
+    let root = layout_of(
+        "<body><div id='c' style='width: 400px; margin: 0 auto; height: 20px'></div></body>",
+        "",
+    );
+    let c = find(&root, "c");
+    // 800px viewport, 400px box: 200px of free space on each side.
+    assert!(
+        (c.rect.origin.x - 200.0).abs() < 1.0,
+        "margin: 0 auto centres the box, x = {}",
+        c.rect.origin.x
+    );
+}
+
+#[test]
+fn max_width_column_is_centred_by_auto_margins() {
+    let root = layout_of(
+        "<body><div id='c' style='max-width: 500px; margin: 0 auto; height: 20px'></div></body>",
+        "",
+    );
+    let c = find(&root, "c");
+    assert!((c.rect.width() - 500.0).abs() < 1.0, "max-width clamps");
+    assert!(
+        (c.rect.origin.x - 150.0).abs() < 1.0,
+        "clamped column is centred, x = {}",
+        c.rect.origin.x
+    );
+}

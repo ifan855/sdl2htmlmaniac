@@ -493,21 +493,57 @@ fn global_manager() -> &'static Mutex<FontManager> {
 /// Measure the width of a single line of text in pixels.
 /// Returns 0.0 when no font can be loaded (callers fall back to one line).
 pub fn measure_line(line: &str, opts: &TextOptions) -> f32 {
-    let mut manager = match global_manager().lock() {
-        Ok(m) => m,
-        Err(_) => return 0.0,
-    };
-    let Some(face) = manager.get(opts.family, opts.weight, opts.style) else {
-        return 0.0;
-    };
-    let text = apply_text_transform(line, opts.text_transform);
-    let mut width = 0.0f32;
-    for ch in text.chars() {
-        if ch == ' ' {
-            width += opts.space_width(face);
-        } else {
-            width += face.glyph_metrics(ch, opts.size).advance_width + opts.letter_spacing;
+    // Measuring is called constantly — once per word while wrapping, once per
+    // line while painting — and every call used to take the font lock and walk
+    // the string through `glyph_metrics`. Memoising turns a re-layout of an
+    // unchanged page into hash lookups.
+    type MeasureKey = (String, String, String, String, String, u32, u32, u32);
+    static CACHE: OnceLock<Mutex<HashMap<MeasureKey, f32>>> = OnceLock::new();
+    /// Bounded; a busy document with animated text cannot grow this forever.
+    const MAX_ENTRIES: usize = 32_768;
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key: MeasureKey = (
+        line.to_string(),
+        opts.family.to_string(),
+        weight_key(opts.weight),
+        opts.style.to_string(),
+        opts.text_transform.to_string(),
+        opts.size.to_bits(),
+        opts.letter_spacing.to_bits(),
+        opts.word_spacing.to_bits(),
+    );
+    if let Ok(map) = cache.lock() {
+        if let Some(width) = map.get(&key) {
+            return *width;
         }
+    }
+
+    let width = {
+        let mut manager = match global_manager().lock() {
+            Ok(m) => m,
+            Err(_) => return 0.0,
+        };
+        let Some(face) = manager.get(opts.family, opts.weight, opts.style) else {
+            return 0.0;
+        };
+        let text = apply_text_transform(line, opts.text_transform);
+        let mut width = 0.0f32;
+        for ch in text.chars() {
+            if ch == ' ' {
+                width += opts.space_width(face);
+            } else {
+                width += face.glyph_metrics(ch, opts.size).advance_width + opts.letter_spacing;
+            }
+        }
+        width
+    };
+
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, width);
     }
     width
 }
@@ -603,6 +639,157 @@ pub fn apply_text_transform(text: &str, transform: &str) -> String {
     }
 }
 
+/// Natural line height (`line-height: normal`) for a face, in pixels: the font's
+/// own ascent + descent + line gap.
+///
+/// Layout asks for this per line, so results are memoised per face/size; the
+/// lookup itself would otherwise walk the system font directories the first
+/// time and take the global font lock every call.
+pub fn normal_line_height(
+    family: &str,
+    weight: FontWeight,
+    style: &str,
+    px_size: f32,
+) -> f32 {
+    type MetricsKey = (String, String, String, u32);
+    static CACHE: OnceLock<Mutex<HashMap<MetricsKey, f32>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (
+        family.to_string(),
+        weight_key(weight),
+        style.to_string(),
+        px_size.to_bits(),
+    );
+    if let Ok(map) = cache.lock() {
+        if let Some(value) = map.get(&key) {
+            return *value;
+        }
+    }
+    let value = match global_manager().lock() {
+        Ok(mut manager) => match manager.get(family, weight, style) {
+            Some(face) => face
+                .font
+                .horizontal_line_metrics(px_size)
+                .map(|m| (m.ascent - m.descent + m.line_gap).max(px_size))
+                .unwrap_or(px_size * 1.2),
+            None => px_size * 1.2,
+        },
+        Err(_) => px_size * 1.2,
+    };
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, value);
+    }
+    value
+}
+
+/// Identity of one rasterised text line: family, face, size, spacing and
+/// colour. Two draws that produce the same key share a single GPU texture, so
+/// repainting static text costs a blit instead of a full rasterise + upload.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct TextKey {
+    text: String,
+    family: String,
+    weight: String,
+    style: String,
+    /// Font size, letter spacing and word spacing as raw `f32` bit patterns so
+    /// the key stays `Eq + Hash`.
+    size_bits: u32,
+    letter_spacing_bits: u32,
+    word_spacing_bits: u32,
+    color: [u8; 4],
+}
+
+impl TextKey {
+    pub fn new(
+        text: &str,
+        style: &crate::css::ComputedStyle,
+        px_size: f32,
+        color: crate::css::Color,
+        letter_spacing: f32,
+        word_spacing: f32,
+    ) -> Self {
+        Self {
+            text: text.to_string(),
+            family: style.font_family.clone(),
+            weight: weight_key(style.font_weight),
+            style: style.font_style.clone(),
+            size_bits: px_size.to_bits(),
+            letter_spacing_bits: letter_spacing.to_bits(),
+            word_spacing_bits: word_spacing.to_bits(),
+            color: [
+                color.r,
+                color.g,
+                color.b,
+                (color.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ],
+        }
+    }
+}
+
+/// Rasterised text lines kept as GPU textures, keyed by [`TextKey`].
+///
+/// Text used to be re-rasterised into a fresh `Surface` and uploaded as a new
+/// `Texture` on every single frame, which dominated the cost of an animation
+/// (hover transitions repaint the whole page ~60 times a second). Caching the
+/// textures makes a repeated line one blit.
+pub struct TextCache {
+    entries: HashMap<TextKey, sdl2::render::Texture<'static>>,
+}
+
+impl Default for TextCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextCache {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    /// The cached texture for `key`, if it is still resident.
+    pub fn get(
+        &mut self,
+        key: &TextKey,
+    ) -> Option<&mut sdl2::render::Texture<'static>> {
+        self.entries.get_mut(key)
+    }
+
+    /// Forget everything (used when fonts are re-registered).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Upload `surface` as a texture and remember it under `key`.
+    ///
+    /// `textures` must be the creator of the renderer that owns this cache —
+    /// see the safety note below.
+    pub fn insert(
+        &mut self,
+        textures: &sdl2::render::TextureCreator<sdl2::render::WindowContext>,
+        key: TextKey,
+        surface: &sdl2::surface::Surface<'_>,
+    ) {
+        // Bounded so text that keeps changing (unusual, but possible through
+        // CSS counters/timers) cannot grow the cache without limit.
+        const MAX_ENTRIES: usize = 4096;
+        let Ok(texture) = textures.create_texture_from_surface(surface) else {
+            return;
+        };
+        if self.entries.len() >= MAX_ENTRIES {
+            self.entries.clear();
+        }
+        // SAFETY: the texture is owned by this cache, which lives in the same
+        // `Renderer` as the `TextureCreator` that produced it and is dropped
+        // before the canvas those borrows reach — so the texture never outlives
+        // its renderer, and it is only ever drawn through that renderer.
+        let texture: sdl2::render::Texture<'static> = unsafe { std::mem::transmute(texture) };
+        self.entries.insert(key, texture);
+    }
+}
+
 /// Render a line of text to an SDL2 ARGB surface using fontdue glyph bitmaps.
 /// (Called by the renderer; kept here next to the font code.)
 pub fn render_text_surface<'a>(
@@ -619,7 +806,16 @@ pub fn render_text_surface<'a>(
 
     let text_width = measure_with_face(font, text, px_size, letter_spacing, word_spacing);
     let width = (text_width.ceil() as u32).max(1);
-    let height = ((px_size * 1.5).ceil() as u32).max(1);
+    // Size the strip from the face's own metrics (falling back to a 1.2em
+    // approximation) so ascenders and descenders are never clipped and the
+    // baseline sits where the layout expects it.
+    let (ascent, descent) = font
+        .font
+        .horizontal_line_metrics(px_size)
+        .map(|m| (m.ascent, m.descent))
+        .unwrap_or((px_size * 0.88, -px_size * 0.32));
+    let ink_height = (ascent - descent).max(px_size * 1.2);
+    let height = (ink_height.ceil() as u32).max(1);
 
     let mut surface = Surface::new(width, height, PixelFormatEnum::ARGB8888).ok()?;
 
@@ -632,7 +828,7 @@ pub fn render_text_surface<'a>(
     let base_a = (color.a * 255.0) as u8;
 
     let mut pen_x = 0.0f32;
-    let baseline = px_size * 1.1;
+    let baseline = ascent;
     let pitch = surface.pitch() as usize;
 
     // Lock the surface for direct pixel access

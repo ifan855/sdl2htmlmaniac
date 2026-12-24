@@ -21,6 +21,9 @@ use sdl2htmlmaniac::layout::{
 };
 use sdl2htmlmaniac::render;
 
+/// Target frame time: 60 Hz. The loop sleeps only what is left of it.
+const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
+
 fn main() -> Result<()> {
     env_logger::init();
 
@@ -39,8 +42,9 @@ fn main() -> Result<()> {
         .and_then(|i| args.get(i + 1))
         .cloned();
 
-    let (html_source, base_dir) = if args[1] == "--demo" {
-        println!("Running demo...");
+    let is_demo = args[1] == "--demo";
+    let (html_source, base_dir) = if is_demo {
+        println!("Running the built-in feature tour (assets/demo.html)...");
         (demo_html().to_string(), None)
     } else {
         let html_path = &args[1];
@@ -57,7 +61,15 @@ fn main() -> Result<()> {
     let extra_css = args.get(2).filter(|s| !s.starts_with("--"));
 
     let sdl_context = sdl2::init().map_err(|e| anyhow!("SDL2 init failed: {}", e))?;
-    let mut canvas = render::create_window(&sdl_context, "sdl2htmlmaniac", 800, 600)
+    // The demo is a wide showcase page, so give it a window that shows the
+    // three-column layout instead of the phone/tablet breakpoint.
+    let (win_w, win_h) = if is_demo { (1180, 820) } else { (800, 600) };
+    let title = if is_demo {
+        "sdl2htmlmaniac — feature tour"
+    } else {
+        "sdl2htmlmaniac"
+    };
+    let mut canvas = render::create_window(&sdl_context, title, win_w, win_h)
         .map_err(|e| anyhow!("Window creation failed: {}", e))?;
 
     // Without this SDL never emits `TextInput`, so typed characters would be
@@ -91,7 +103,8 @@ fn main() -> Result<()> {
         {
             let mut renderer = render::Renderer::new(&mut canvas);
             app.register_web_fonts(&mut renderer);
-            renderer.render(&app.layout, &app.ctx, app.scroll_y);
+            // Paint without presenting: the framebuffer is read straight after.
+            renderer.draw(&app.layout, &app.ctx, app.scroll_y);
         }
         save_screenshot(&mut canvas, &path)?;
         println!("Screenshot saved to {}", path);
@@ -111,6 +124,7 @@ fn main() -> Result<()> {
     let mut active_cursor: Option<Cursor> = None;
     let mut running = true;
     while running {
+        let frame_start = Instant::now();
         for event in event_pump.poll_iter() {
             match event {
                 Event::Quit { .. } => {
@@ -196,7 +210,13 @@ fn main() -> Result<()> {
 
         renderer.render(&app.layout, &app.ctx, app.scroll_y);
 
-        std::thread::sleep(Duration::from_millis(16));
+        // Frame pacing. When vsync is active `present()` already blocks until
+        // the display's next refresh, so only the remainder of a 60 Hz frame
+        // budget is slept. Sleeping a flat 16 ms on top of that vsync wait used
+        // to cap the renderer at ~30 fps and made hover transitions feel slow.
+        if let Some(rest) = FRAME_BUDGET.checked_sub(frame_start.elapsed()) {
+            std::thread::sleep(rest);
+        }
     }
 
     Ok(())
@@ -2240,100 +2260,13 @@ fn set_dom_attribute(element: &html::Handle, name: &str, value: &str) {
     }
 }
 
-/// Built-in demo document: flexbox, CSS Grid with implicit rows, and a
-/// running @keyframes animation.
+/// Built-in demo document: a full-feature tour of the renderer — flexbox,
+/// grid, multi-column, gradients, radius, shadows, filters, blend modes,
+/// backdrop blur, clip paths, transforms, transitions, `@keyframes`, tables,
+/// forms, inline SVG and images.
+///
+/// It lives in `assets/demo.html` so it can be edited as an ordinary page and
+/// is embedded into the binary at build time.
 fn demo_html() -> &'static str {
-    r##"<!DOCTYPE html>
-<html>
-<head>
-<style>
-    body { margin: 0; font-family: sans-serif; }
-    .container { display: flex; padding: 20px; background: #1a1a2e; }
-    .box {
-        flex: 1;
-        margin: 10px;
-        padding: 20px;
-        background: #16213e;
-        color: white;
-        transition: background-color 0.5s ease;
-    }
-    .box h2 { color: #e94560; margin-top: 0; }
-    #grid-demo { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; padding: 20px; }
-    .grid-item { background: #0f3460; color: white; padding: 15px; text-align: center; }
-    @keyframes pulse {
-        from { background-color: #0f3460; }
-        to { background-color: #e94560; }
-    }
-    #animate-demo { display: flex; gap: 10px; padding: 20px; }
-    .pulse {
-        flex: 1;
-        padding: 20px;
-        color: white;
-        text-align: center;
-        animation: pulse 1.5s ease-in-out infinite alternate;
-    }
-    #showcase {
-        display: flex;
-        gap: 16px;
-        padding: 20px;
-        color: white;
-        background: #101020;
-    }
-    .card {
-        flex: 1;
-        padding: 16px;
-        border-radius: 14px;
-        border: 2px solid #e94560;
-        background: linear-gradient(135deg, #16213e, #0f3460);
-        box-shadow: 4px 6px 10px rgba(0, 0, 0, 0.6);
-    }
-    .card h3 { margin: 0 0 8px 0; color: #e94560; }
-    .card ul { margin: 8px 0; padding-left: 24px; }
-    table { border-collapse: collapse; color: white; }
-    td, th { border: 1px solid #e94560; padding: 4px 10px; }
-</style>
-</head>
-<body>
-    <div class="container">
-        <div class="box"><h2>Flexbox</h2><p>Three equal boxes</p></div>
-        <div class="box"><h2>Layout</h2><p>Powered by SDL2</p></div>
-        <div class="box"><h2>CSS</h2><p>Variables, transitions</p></div>
-    </div>
-    <div id="grid-demo">
-        <div class="grid-item">Grid 1</div>
-        <div class="grid-item">Grid 2</div>
-        <div class="grid-item">Grid 3</div>
-        <div class="grid-item">Grid 4</div>
-        <div class="grid-item">Grid 5</div>
-        <div class="grid-item">Grid 6</div>
-    </div>
-    <div id="animate-demo">
-        <div class="pulse">CSS animations</div>
-    </div>
-    <div id="showcase">
-        <div class="card">
-            <h3>Rounded + Gradient + Shadow</h3>
-            <p>HTML tags are styled via CSS: <b>bold</b>, <i>italic</i>, <a href="#">links</a>.</p>
-            <ul><li>First item</li><li>Second item</li></ul>
-        </div>
-        <div class="card">
-            <h3>Inline SVG &amp; Images</h3>
-            <svg width="96" height="64" viewBox="0 0 96 64">
-                <rect width="96" height="64" rx="10" fill="#16213e"/>
-                <circle cx="48" cy="32" r="22" fill="#e94560"/>
-            </svg>
-            <img width="96" height="64" alt="data-url image"
-                 src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc5NicgaGVpZ2h0PSc2NCc+PHJlY3Qgd2lkdGg9Jzk2JyBoZWlnaHQ9JzY0JyBmaWxsPScjMGYzNDYwJy8+PGNpcmNsZSBjeD0nNDgnIGN5PSczMicgcj0nMjInIGZpbGw9JyNlOTQ1NjAnLz48L3N2Zz4=">
-        </div>
-        <div class="card">
-            <h3>Tables</h3>
-            <table>
-                <tr><th>Tag</th><th>Support</th></tr>
-                <tr><td>svg</td><td>yes</td></tr>
-                <tr><td>video</td><td>mpv</td></tr>
-            </table>
-        </div>
-    </div>
-</body>
-</html>"##
+    include_str!("../assets/demo.html")
 }
