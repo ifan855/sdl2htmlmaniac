@@ -168,7 +168,23 @@ pub(crate) fn layout_table(
         return (boxes, y);
     }
 
+    // `border-spacing` (only meaningful with separated borders): one gap
+    // between neighbouring columns/rows plus an outer gap on every edge.
+    // `parent_style` is the table's own computed style.
+    let (hspace, vspace) = if parent_style
+        .border_collapse
+        .trim()
+        .eq_ignore_ascii_case("collapse")
+    {
+        (0.0, 0.0)
+    } else {
+        let (h, v) = parent_style.border_spacing;
+        (h.max(0.0), v.max(0.0))
+    };
+
     // Column widths: explicit cell widths first, then a fair share of the rest.
+    // The available width loses (columns + 1) border-spacing gaps.
+    let usable_width = (content_rect.width() - hspace * (num_cols as f32 + 1.0)).max(0.0);
     let mut col_widths = vec![0.0f32; num_cols];
     if let Some(first_row) = row_cells.first() {
         for cell in first_row {
@@ -179,7 +195,7 @@ pub(crate) fn layout_table(
             let width = if let Some(px) = spec.strip_suffix("px").and_then(|v| v.trim().parse::<f32>().ok()) {
                 Some(px)
             } else if let Some(pct) = spec.strip_suffix('%').and_then(|v| v.trim().parse::<f32>().ok()) {
-                Some(content_rect.width() * pct / 100.0)
+                Some(usable_width * pct / 100.0)
             } else {
                 spec.parse::<f32>().ok()
             };
@@ -193,7 +209,7 @@ pub(crate) fn layout_table(
     }
     let explicit_total: f32 = col_widths.iter().sum();
     let unspecified = col_widths.iter().filter(|w| **w <= 0.0).count();
-    let remaining = (content_rect.width() - explicit_total).max(0.0);
+    let remaining = (usable_width - explicit_total).max(0.0);
     if unspecified > 0 {
         let share = remaining / unspecified as f32;
         for w in &mut col_widths {
@@ -201,18 +217,18 @@ pub(crate) fn layout_table(
                 *w = share;
             }
         }
-    } else if explicit_total < content_rect.width() {
-        let extra = (content_rect.width() - explicit_total) / num_cols as f32;
+    } else if explicit_total < usable_width {
+        let extra = (usable_width - explicit_total) / num_cols as f32;
         for w in &mut col_widths {
             *w += extra;
         }
     }
 
     let mut col_offsets = Vec::with_capacity(num_cols);
-    let mut cursor_x = content_rect.origin.x;
+    let mut cursor_x = content_rect.origin.x + hspace;
     for w in &col_widths {
         col_offsets.push(cursor_x);
-        cursor_x += *w;
+        cursor_x += w + hspace;
     }
     let span_width = |cell: &TableCell| -> f32 {
         (cell.col..(cell.col + cell.col_span).min(num_cols))
@@ -277,10 +293,10 @@ pub(crate) fn layout_table(
     }
 
     let mut row_offsets = Vec::with_capacity(row_heights.len());
-    let mut cursor_y = y;
+    let mut cursor_y = y + vspace;
     for h in &row_heights {
         row_offsets.push(cursor_y);
-        cursor_y += h;
+        cursor_y += h + vspace;
     }
 
     // Lay out rows, building boxes for cells.

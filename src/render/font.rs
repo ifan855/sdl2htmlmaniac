@@ -894,6 +894,43 @@ pub fn normal_line_height(
     value
 }
 
+/// (ascent, descent) of a face at `px_size`, in pixels (descent is positive).
+///
+/// Used by the inline layout to build real line boxes: the baseline comes
+/// from font metrics instead of the previous heuristic offsets, so mixed
+/// font sizes on one line align the way a browser aligns them.
+pub fn ascent_descent(family: &str, weight: FontWeight, style: &str, px_size: f32) -> (f32, f32) {
+    type MetricsKey = (String, String, String, u32);
+    static CACHE: OnceLock<Mutex<HashMap<MetricsKey, (f32, f32)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (
+        family.to_string(),
+        weight_key(weight),
+        style.to_string(),
+        px_size.to_bits(),
+    );
+    if let Ok(map) = cache.lock() {
+        if let Some(value) = map.get(&key) {
+            return *value;
+        }
+    }
+    let value = match global_manager().lock() {
+        Ok(mut manager) => match manager.get_list(family, weight, style) {
+            Some(face) => face
+                .font
+                .horizontal_line_metrics(px_size)
+                .map(|m| (m.ascent, -m.descent))
+                .unwrap_or((px_size * 0.9, px_size * 0.3)),
+            None => (px_size * 0.9, px_size * 0.3),
+        },
+        Err(_) => (px_size * 0.9, px_size * 0.3),
+    };
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, value);
+    }
+    value
+}
+
 /// Identity of one rasterised text line: family, face, size, spacing and
 /// colour. Two draws that produce the same key share a single GPU texture, so
 /// repainting static text costs a blit instead of a full rasterise + upload.

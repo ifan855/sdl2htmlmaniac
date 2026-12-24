@@ -479,6 +479,9 @@ pub struct ComputedStyle {
     pub list_style_position: String,
     pub object_fit: String,
     pub border_collapse: String,
+    /// `border-spacing: <h> <v>` (separate borders only). The CSS initial
+    /// value is 2px, matching the browser UA default.
+    pub border_spacing: (f32, f32),
     pub content: Option<String>,
     /// `filter` function list (raw text), empty when `none`.
     pub filter: String,
@@ -663,6 +666,7 @@ impl Default for ComputedStyle {
             list_style_position: "outside".to_string(),
             object_fit: "fill".to_string(),
             border_collapse: "separate".to_string(),
+            border_spacing: (2.0, 2.0),
             content: None,
             filter: String::new(),
             backdrop_filter: String::new(),
@@ -2127,6 +2131,25 @@ fn apply_declaration(
         }
         "border-collapse" => {
             if let Some(s) = keyword(value) { style.border_collapse = s; }
+        }
+        "border-spacing" => {
+            // one value applies to both axes; two values are <h> <v>.
+            let lengths: Vec<String> = match value {
+                DeclarationValue::List(items) => items.iter().map(declaration_to_string).collect(),
+                other => vec![declaration_to_string(other)],
+            };
+            let parse_px = |s: &str| -> Option<f32> {
+                let s = s.trim().to_lowercase();
+                s.strip_suffix("px").and_then(|v| v.trim().parse().ok())
+                    .or_else(|| s.parse().ok())
+            };
+            if lengths.len() >= 2 {
+                if let (Some(h), Some(v)) = (parse_px(&lengths[0]), parse_px(&lengths[1])) {
+                    style.border_spacing = (h, v);
+                }
+            } else if let Some(hv) = lengths.first().and_then(|s| parse_px(s)) {
+                style.border_spacing = (hv, hv);
+            }
         }
         "content" => {
             style.content = Some(declaration_to_string(value));

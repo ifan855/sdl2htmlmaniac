@@ -373,19 +373,162 @@ fn flush_line(flow: &mut Flow) {
     let total: f32 = metrics.iter().map(|m| m.outer_width).sum::<f32>()
         + gap * pieces.len().saturating_sub(1) as f32;
 
-    // Half-leading that centres the text's ink inside the line box; pure inline
-    // boxes are offset by it so their baselines agree with the surrounding text.
-    // The ink height comes from the face's own metrics, exactly as the renderer
-    // computes it, so mixed font sizes stay on one baseline.
-    let parent_ink = font_sys::normal_line_height(
+    // Real line-box model (CSS 2.1 §10.8): the baseline comes from font
+    // metrics. Every inline piece contributes (above, below) extents around
+    // the baseline; the line box is as tall as the widest pair. This makes
+    // mixed font sizes, inline-block cards and empty inline-blocks align the
+    // way a browser aligns them instead of sitting in hand-tuned offsets.
+    let (strut_ascent, strut_descent) = font_sys::ascent_descent(
         &flow.parent_style.font_family,
         flow.parent_style.font_weight,
         &flow.parent_style.font_style,
         font_px,
     );
-    let line_half = ((flow.line_height - parent_ink) / 2.0).max(0.0);
+    // The strut's effective extents include the leading of the parent's
+    // DECLARED line-height — not the line box height that inline pieces have
+    // already grown (flow.line_height doubles as a running max during
+    // collection; using it here double-counted tall inline-blocks into the
+    // strut's leading).
+    let declared_line_height = super::line_height_px(flow.parent_style, font_px);
+    let strut_ink = strut_ascent + strut_descent;
+    let strut_half_leading = ((declared_line_height - strut_ink) / 2.0).max(0.0);
+    let strut_above = strut_ascent + strut_half_leading;
+    let strut_below = strut_descent + strut_half_leading;
+
+    // Extents of each piece around the line baseline, plus the y offset of
+    // the piece's border-box top relative to the baseline (after placement).
+    struct PieceAlign {
+        above: f32,
+        below: f32,
+        top_from_baseline: f32,
+    }
+    let piece_aligns: Vec<PieceAlign> = pieces
+        .iter()
+        .zip(metrics.iter())
+        .map(|(piece, metric)| match piece {
+            Piece::Text(_) => PieceAlign {
+                above: strut_above,
+                below: strut_below,
+                top_from_baseline: strut_ascent + strut_half_leading,
+            },
+            Piece::Box(b) => {
+                let box_font = b.font_px(flow.ctx);
+                let box_w = b.rect.width().max(1.0);
+                let pad_t = resolve(b.style.padding.top.clone(), box_font, flow.ctx, box_w);
+                let bor_t = resolve(b.style.border_width.top.clone(), box_font, flow.ctx, box_w);
+                let pad_b = resolve(b.style.padding.bottom.clone(), box_font, flow.ctx, box_w);
+                let bor_b = resolve(b.style.border_width.bottom.clone(), box_font, flow.ctx, box_w);
+                if b.style.display == Display::Inline {
+                    // Pure inline boxes: their text baseline sits on the line
+                    // baseline (vertical padding/border do not grow the line).
+                    let (a, d) = font_sys::ascent_descent(
+                        &b.style.font_family,
+                        b.style.font_weight,
+                        &b.style.font_style,
+                        box_font,
+                    );
+                    PieceAlign {
+                        above: (a + pad_t + bor_t).max(a),
+                        below: (d + pad_b + bor_b).max(d),
+                        top_from_baseline: pad_t + bor_t + a,
+                    }
+                } else {
+                    // Inline-block / inline-flex: baseline is the baseline of
+                    // its last in-flow line — approximated by the first text
+                    // line when the box has text, otherwise the bottom margin
+                    // edge (the CSS rule for boxes with no line boxes).
+                    let (a, d) = font_sys::ascent_descent(
+                        &b.style.font_family,
+                        b.style.font_weight,
+                        &b.style.font_style,
+                        box_font,
+                    );
+                    let has_text = b
+                        .text_run
+                        .as_ref()
+                        .map(|t| !t.trim().is_empty())
+                        .unwrap_or(false);
+                    let inner_baseline = if has_text {
+                        pad_t + bor_t + a
+                    } else {
+                        b.rect.height()
+                    };
+                    let mut above = metric.margin_top + inner_baseline;
+                    let mut below = b.rect.height() + pad_b + bor_b - inner_baseline
+                        + resolve(b.style.margin.bottom.clone(), box_font, flow.ctx, box_w);
+                    // vertical-align: middle / top / bottom reposition the
+                    // box relative to the line instead of sharing a baseline.
+                    match b.style.vertical_align.trim().to_lowercase().as_str() {
+                        "middle" => {
+                            // Centre the box on (baseline - x-height/2);
+                            // x-height ≈ 0.52em is close enough for layout.
+                            let x_height = box_font * 0.52;
+                            let centre = strut_ascent - x_height / 2.0;
+                            let box_top = centre - (b.rect.height() + pad_t + bor_t) / 2.0;
+                            above = box_top + b.rect.height() + pad_t + bor_t;
+                            below = strut_below.max(
+                                -(box_top) + b.rect.height() + pad_b + bor_b + resolve(
+                                    b.style.margin.bottom.clone(), box_font, flow.ctx, box_w,
+                                ),
+                            );
+                            return PieceAlign {
+                                above,
+                                below: below.max(0.0),
+                                top_from_baseline: box_top + pad_t + bor_t * 0.0,
+                            };
+                        }
+                        "top" => {
+                            return PieceAlign {
+                                above: strut_above.max(
+                                    metric.margin_top + b.rect.height() + pad_t + bor_t,
+                                ),
+                                below: strut_below,
+                                top_from_baseline: strut_above - metric.margin_top,
+                            };
+                        }
+                        "bottom" => {
+                            return PieceAlign {
+                                above: strut_above,
+                                below: strut_below.max(
+                                    b.rect.height() + pad_b + bor_b
+                                        + resolve(
+                                            b.style.margin.bottom.clone(),
+                                            box_font,
+                                            flow.ctx,
+                                            box_w,
+                                        ),
+                                ),
+                                top_from_baseline: f32::MIN, // placed after the line height is known
+                            };
+                        }
+                        _ => {}
+                    }
+                    PieceAlign {
+                        above,
+                        below: below.max(0.0),
+                        // The border-box top sits `inner_baseline` above the
+                        // line baseline: the top margin moves the margin box
+                        // down without moving the baseline within the box.
+                        top_from_baseline: inner_baseline,
+                    }
+                }
+            }
+        })
+        .collect();
+
+    let max_above = piece_aligns
+        .iter()
+        .map(|pa| pa.above)
+        .fold(strut_above, f32::max);
+    let max_below = piece_aligns
+        .iter()
+        .map(|pa| pa.below)
+        .fold(strut_below, f32::max);
+    let placed_line_height = (max_above + max_below).max(declared_line_height);
+    let baseline_y = flow.y + max_above;
+
     let mut x = if rtl { start_x + total } else { start_x };
-    for (piece, metric) in pieces.into_iter().zip(metrics) {
+    for ((piece, metric), align) in pieces.into_iter().zip(metrics).zip(piece_aligns) {
         let width = metric.outer_width;
         if rtl {
             x -= width;
@@ -395,8 +538,8 @@ fn flush_line(flow: &mut Flow) {
                 let mut b = LayoutBox::new(
                     flow.element.clone(),
                     PixelRect::new(
-                        PixelPoint::new(x, flow.y),
-                        PixelSize::new(width.max(0.0), flow.line_height),
+                        PixelPoint::new(x, baseline_y - align.top_from_baseline),
+                        PixelSize::new(width.max(0.0), align.above + align.below),
                     ),
                     flow.parent_style.clone(),
                     flow.parent_vars.clone(),
@@ -408,27 +551,23 @@ fn flush_line(flow: &mut Flow) {
             Piece::Box(mut b) => {
                 // The box (and everything inside it) was built at the line's
                 // left edge; move the whole subtree to where it actually sits.
-                let y = if b.style.display == Display::Inline {
-                    // Pure inline boxes align their text baseline with the
-                    // line's baseline, so differently sized inline text (links,
-                    // `small`, `code`, …) sits on the same baseline as its
-                    // neighbours.
-                    let box_font = b.font_px(flow.ctx);
-                    let box_w = b.rect.width();
-                    let pad_t = resolve(
-                        b.style.padding.top.clone(), box_font, flow.ctx, box_w,
-                    );
-                    let bor_t = resolve(
-                        b.style.border_width.top.clone(), box_font, flow.ctx, box_w,
-                    );
-                    flow.y + line_half + 1.1 * (font_px - box_font) - pad_t - bor_t
+                let box_font = b.font_px(flow.ctx);
+                let margin_bottom = resolve(
+                    b.style.margin.bottom.clone(),
+                    box_font,
+                    flow.ctx,
+                    line_box_width,
+                );
+                let y = if (align.top_from_baseline - f32::MIN).abs() < 1.0 {
+                    // vertical-align: bottom — bottom margin edge on the line
+                    // box bottom.
+                    baseline_y + max_below
+                        - b.rect.height()
+                        - pad_b_of(&b, flow)
+                        - bor_b_of(&b, flow)
+                        - margin_bottom
                 } else {
-                    // Inline-block / inline-flex: pay the top margin, then
-                    // centre the box in whatever slack the line box has left, so
-                    // a tall card can never spill into the line below it.
-                    let slack =
-                        (flow.line_height - metric.margin_top - b.rect.height()).max(0.0);
-                    flow.y + metric.margin_top + slack / 2.0
+                    baseline_y - align.top_from_baseline
                 };
                 let inner_x = if rtl { x + metric.margin_right } else { x + metric.margin_left };
                 super::move_box_to(&mut b, inner_x, y);
@@ -437,14 +576,27 @@ fn flush_line(flow: &mut Flow) {
         }
         x += if rtl { -(width + gap) } else { width + gap };
     }
-    // Advance by the height this line actually needed — which may be taller
-    // than the parent's own line-height when it holds a tall inline-block
-    // (a 150px inline <svg>, say). Advancing by the reset default instead
-    // made following blocks overlap the tall line.
-    let placed_line_height = flow.line_height;
     flow.line_width = 0.0;
     flow.line_height = super::line_height_px(flow.parent_style, font_px);
     flow.y += placed_line_height;
+}
+
+fn pad_b_of(b: &LayoutBox, flow: &Flow<'_>) -> f32 {
+    resolve(
+        b.style.padding.bottom.clone(),
+        b.font_px(flow.ctx),
+        flow.ctx,
+        b.rect.width(),
+    )
+}
+
+fn bor_b_of(b: &LayoutBox, flow: &Flow<'_>) -> f32 {
+    resolve(
+        b.style.border_width.bottom.clone(),
+        b.font_px(flow.ctx),
+        flow.ctx,
+        b.rect.width(),
+    )
 }
 
 /// `margin-left/right: auto` absorbs the leftover space on that side — the way
@@ -580,7 +732,7 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                 let margin_t = resolve(style.margin.top.clone(), font_px, flow.ctx, flow.content_rect.width());
                 let margin_b = resolve(style.margin.bottom.clone(), font_px, flow.ctx, flow.content_rect.width());
 
-                if style.position == crate::css::Position::Absolute {
+                if matches!(style.position, crate::css::Position::Absolute | crate::css::Position::Fixed) {
                     flush_line(flow);
                     flow.settle_pending_margin();
                     let rect = PixelRect::new(
@@ -708,18 +860,19 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                         collapsed_top = 0.0;
                     }
                     let (float_left, float_right) = flow.float_insets_at(flow.y + collapsed_top);
+                    // A block box keeps its full width beside floats — only the
+                    // line boxes inside it shorten (the engine used to narrow
+                    // the block itself, painting backgrounds narrower than a
+                    // browser would).
                     let width = match &style.width {
-                        crate::css::Length::Auto => (flow.content_rect.width()
-                            - float_left
-                            - float_right
-                            - margin_l
-                            - margin_r)
-                            .max(0.0),
+                        crate::css::Length::Auto => {
+                            (flow.content_rect.width() - margin_l - margin_r).max(0.0)
+                        }
                         _ => flow.content_rect.width(), // explicit width resolved in layout_element_box
                     };
                     let rect = PixelRect::new(
                         PixelPoint::new(
-                            flow.content_rect.origin.x + float_left + margin_l,
+                            flow.content_rect.origin.x + margin_l,
                             flow.y + collapsed_top,
                         ),
                         PixelSize::new(width, 0.0),
@@ -729,7 +882,14 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                         flow.abspos_containing, index, true, None,
                     );
                     apply_auto_margins(&mut b, flow, margin_l, margin_r);
-                    flow.y = b.rect.max_y();
+                    // A relative box is shifted visually by top/left, but the
+                    // flow continues where the box would sit unshifted (the
+                    // shift must not push following content down).
+                    flow.y = if style.position == crate::css::Position::Relative {
+                        flow.y + collapsed_top + b.rect.height()
+                    } else {
+                        b.rect.max_y()
+                    };
                     flow.boxes.push(b);
                     // The bottom margin pending for the next sibling is ours
                     // combined with the last child's, when it collapses
