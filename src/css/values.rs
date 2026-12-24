@@ -102,7 +102,7 @@ fn parse_rgb_color(s: &str) -> Option<Color> {
     let end = s.rfind(')')?;
     let inner = &s[start..end];
     let parts: Vec<&str> = inner
-        .split(|c| c == ',' || c == ' ')
+        .split([',', ' '])
         .filter(|p| !p.is_empty())
         .collect();
 
@@ -128,7 +128,7 @@ fn parse_hsl_color(s: &str) -> Option<Color> {
     let end = s.rfind(')')?;
     let inner = &s[start..end];
     let parts: Vec<&str> = inner
-        .split(|c| c == ',' || c == ' ')
+        .split([',', ' '])
         .filter(|p| !p.is_empty())
         .collect();
 
@@ -208,7 +208,6 @@ fn named_color(name: &str) -> Option<Color> {
         "purple" => Color::rgb(128, 0, 128),
         "pink" => Color::rgb(255, 192, 203),
         "brown" => Color::rgb(165, 42, 42),
-        "pink" => Color::rgb(255, 192, 203),
         "gold" => Color::rgb(255, 215, 0),
         "indigo" => Color::rgb(75, 0, 130),
         "violet" => Color::rgb(238, 130, 238),
@@ -230,8 +229,6 @@ fn named_color(name: &str) -> Option<Color> {
         "orchid" => Color::rgb(218, 112, 214),
         "plum" => Color::rgb(221, 160, 221),
         "crimson" => Color::rgb(220, 20, 60),
-        "gold" => Color::rgb(255, 215, 0),
-        "silver" => Color::rgb(192, 192, 192),
         "snow" => Color::rgb(255, 250, 250),
         "honeydew" => Color::rgb(240, 255, 240),
         "azure" => Color::rgb(240, 255, 255),
@@ -260,13 +257,13 @@ fn named_color(name: &str) -> Option<Color> {
         "firebrick" => Color::rgb(178, 34, 34),
         "indianred" => Color::rgb(205, 92, 92),
         "lightcoral" => Color::rgb(240, 128, 128),
-        "dark salmon" => Color::rgb(233, 150, 122),
+        "darksalmon" => Color::rgb(233, 150, 122),
         "lightsalmon" => Color::rgb(255, 160, 122),
         "orangered" => Color::rgb(255, 69, 0),
         "darkorange" => Color::rgb(255, 140, 0),
-        "darkgold" => Color::rgb(184, 134, 11),
+        "darkgoldenrod" => Color::rgb(184, 134, 11),
         "goldenrod" => Color::rgb(218, 165, 32),
-        "darkkdakhaki" => Color::rgb(189, 183, 107),
+        "darkkhaki" => Color::rgb(189, 183, 107),
         "olivedrab" => Color::rgb(107, 142, 35),
         "yellowgreen" => Color::rgb(154, 205, 50),
         "lawngreen" => Color::rgb(124, 252, 0),
@@ -361,12 +358,20 @@ impl Length {
         None
     }
 
-    /// Resolve to pixels given a context (font size, viewport, parent size).
-    pub fn to_px(&self, font_size: f32, viewport_width: f32, viewport_height: f32, parent_size: f32) -> f32 {
+    /// Resolve to pixels given a context (element font size, root font size,
+    /// viewport, and the containing block size percentages resolve against).
+    pub fn to_px(
+        &self,
+        font_size: f32,
+        root_font_size: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+        parent_size: f32,
+    ) -> f32 {
         match self {
             Length::Px(v) => *v,
             Length::Em(v) => v * font_size,
-            Length::Rem(v) => v * font_size, // TODO: root font size
+            Length::Rem(v) => v * root_font_size,
             Length::Percent(v) => parent_size * v / 100.0,
             Length::Vw(v) => viewport_width * v / 100.0,
             Length::Vh(v) => viewport_height * v / 100.0,
@@ -403,6 +408,10 @@ pub enum TimeUnit {
 impl Time {
     pub fn parse(s: &str) -> Option<Time> {
         let s = s.trim().to_lowercase();
+        if s == "0" {
+            // Unitless zero is valid CSS for times.
+            return Some(Time(0.0, TimeUnit::Ms));
+        }
         if let Some(num) = s.strip_suffix("ms") {
             num.trim()
                 .parse::<f32>()
@@ -433,8 +442,15 @@ pub struct Angle(pub f32); // in degrees
 impl Angle {
     pub fn parse(s: &str) -> Option<Angle> {
         let s = s.trim().to_lowercase();
+        // Check longer suffixes first: "grad" ends with "rad" and would
+        // otherwise be mis-split.
         if let Some(num) = s.strip_suffix("deg") {
             num.trim().parse().ok().map(Angle)
+        } else if let Some(num) = s.strip_suffix("grad") {
+            num.trim()
+                .parse::<f32>()
+                .ok()
+                .map(|v| Angle(v * 0.9))
         } else if let Some(num) = s.strip_suffix("rad") {
             num.trim()
                 .parse::<f32>()
@@ -442,11 +458,6 @@ impl Angle {
                 .map(|v| Angle(v.to_degrees()))
         } else if let Some(num) = s.strip_suffix("turn") {
             num.trim().parse::<f32>().ok().map(|v| Angle(v * 360.0))
-        } else if let Some(num) = s.strip_suffix("grad") {
-            num.trim()
-                .parse::<f32>()
-                .ok()
-                .map(|v| Angle(v * 0.9))
         } else {
             None
         }
@@ -527,7 +538,7 @@ impl Easing {
                 match pos {
                     StepPosition::Start => ((t * n).ceil()) / n,
                     StepPosition::End => ((t * n).floor()) / n,
-                    StepPosition:: Neither => ((t * n).round()) / n,
+                    StepPosition::Neither => ((t * n).round()) / n,
                 }
             }
         }
@@ -622,7 +633,7 @@ fn parse_single_transform(s: &str) -> Option<(Transform, &str)> {
     let rest = &s[paren_end + 1..];
 
     let args: Vec<&str> = args_str
-        .split(|c| c == ',' || c == ' ')
+        .split([',', ' '])
         .filter(|a| !a.is_empty())
         .collect();
 
@@ -649,19 +660,125 @@ fn parse_single_transform(s: &str) -> Option<(Transform, &str)> {
         }
         "skewx" => Transform::SkewX(Angle::parse(args.first()?)?),
         "skewy" => Transform::SkewY(Angle::parse(args.first()?)?),
-        "matrix" => {
-            if args.len() == 6 {
+        "matrix"
+            if args.len() == 6 => {
                 let mut m = [0.0f32; 6];
                 for (i, a) in args.iter().enumerate() {
                     m[i] = a.parse().ok()?;
                 }
                 Transform::Matrix(m)
-            } else {
-                return None;
             }
-        }
         _ => return None,
     };
 
     Some((transform, rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_colors() {
+        assert_eq!(Color::parse("#fff"), Some(Color::rgb(255, 255, 255)));
+        assert_eq!(Color::parse("#abc"), Some(Color::rgb(170, 187, 204)));
+        assert_eq!(
+            Color::parse("#e94560"),
+            Some(Color::rgb(233, 69, 96))
+        );
+        assert_eq!(Color::parse("#16213e"), Some(Color::rgb(22, 33, 62)));
+        // 4-digit and 8-digit alpha forms
+        let c = Color::parse("#ff000080").unwrap();
+        assert!((c.a - 128.0 / 255.0).abs() < 1e-3);
+        let c = Color::parse("#f00c").unwrap();
+        assert!((c.a - 204.0 / 255.0).abs() < 1e-3);
+        assert_eq!(Color::parse("#xyz"), None);
+        assert_eq!(Color::parse("#12345"), None);
+    }
+
+    #[test]
+    fn parse_rgb_and_hsl() {
+        assert_eq!(Color::parse("rgb(1, 2, 3)"), Some(Color::rgb(1, 2, 3)));
+        let c = Color::parse("rgba(1, 2, 3, 0.5)").unwrap();
+        assert!((c.a - 0.5).abs() < 1e-6);
+        let c = Color::parse("hsl(120, 100%, 50%)").unwrap();
+        assert_eq!(c, Color::rgb(0, 255, 0));
+    }
+
+    #[test]
+    fn named_colors() {
+        assert_eq!(Color::parse("darksalmon"), Some(Color::rgb(233, 150, 122)));
+        assert_eq!(Color::parse("darkgoldenrod"), Some(Color::rgb(184, 134, 11)));
+        assert_eq!(Color::parse("darkkhaki"), Some(Color::rgb(189, 183, 107)));
+        assert_eq!(Color::parse("rebeccapurple"), Some(Color::rgb(102, 51, 153)));
+        assert_eq!(Color::parse("notacolor"), None);
+    }
+
+    #[test]
+    fn length_parse_and_units() {
+        assert_eq!(Length::parse("10px"), Some(Length::Px(10.0)));
+        assert_eq!(Length::parse("1.5em"), Some(Length::Em(1.5)));
+        assert_eq!(Length::parse("50%"), Some(Length::Percent(50.0)));
+        assert_eq!(Length::parse("auto"), Some(Length::Auto));
+        assert_eq!(Length::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn rem_resolves_against_root_font_size() {
+        // 1.5rem must use the ROOT font size, not the element font size.
+        let rem = Length::Rem(1.5);
+        let px = rem.to_px(32.0, 16.0, 800.0, 600.0, 0.0);
+        assert!((px - 24.0).abs() < 1e-6);
+        // em still uses the element font size.
+        let em = Length::Em(1.5);
+        let px = em.to_px(32.0, 16.0, 800.0, 600.0, 0.0);
+        assert!((px - 48.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn time_parse() {
+        assert_eq!(Time::parse("500ms").map(|t| t.to_ms()), Some(500.0));
+        assert_eq!(Time::parse("1.5s").map(|t| t.to_ms()), Some(1500.0));
+        // Unitless zero is valid CSS.
+        assert_eq!(Time::parse("0").map(|t| t.to_ms()), Some(0.0));
+        assert_eq!(Time::parse("banana"), None);
+    }
+
+    #[test]
+    fn angle_parse() {
+        assert_eq!(Angle::parse("90deg").map(|a| a.0), Some(90.0));
+        assert_eq!(Angle::parse("1turn").map(|a| a.0), Some(360.0));
+        assert!((Angle::parse("100grad").unwrap().0 - 90.0).abs() < 1e-4);
+        assert!((Angle::parse("1.5708rad").unwrap().0 - 90.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn easing_evaluate_bounds() {
+        assert!((Easing::Linear.evaluate(0.0) - 0.0).abs() < 1e-6);
+        assert!((Easing::Linear.evaluate(1.0) - 1.0).abs() < 1e-6);
+        assert!((Easing::Linear.evaluate(0.5) - 0.5).abs() < 1e-6);
+        // CSS `ease` is cubic-bezier(0.25, 0.1, 0.25, 1): at half the time it
+        // has covered well over half the distance (~0.8), and it never
+        // overshoots.
+        let mid = Easing::Ease.evaluate(0.5);
+        assert!((0.6..0.99).contains(&mid), "ease(0.5) = {}", mid);
+        // Out-of-range input is clamped, never NaN.
+        assert!(Easing::EaseInOut.evaluate(-5.0) >= 0.0);
+        assert!(Easing::EaseInOut.evaluate(5.0) <= 1.0);
+    }
+
+    #[test]
+    fn transform_list_parse() {
+        let t = Transform::parse("translate(10px, 20px) rotate(45deg)").unwrap();
+        match t {
+            Transform::List(items) => {
+                assert_eq!(items.len(), 2);
+                assert!(matches!(items[0], Transform::Translate { .. }));
+                assert!(matches!(items[1], Transform::Rotate(_)));
+            }
+            other => panic!("expected list, got {:?}", other),
+        }
+        assert_eq!(Transform::parse("none"), Some(Transform::None));
+        assert_eq!(Transform::parse("scale(2)"), Some(Transform::Scale { x: 2.0, y: 2.0 }));
+    }
 }
