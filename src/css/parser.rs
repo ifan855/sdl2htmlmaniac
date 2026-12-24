@@ -3,11 +3,14 @@
 use std::collections::HashMap;
 
 use crate::css::values::{Color, Easing, Length, Time, Transform};
+use crate::css::Keyframe;
 
 /// A parsed CSS stylesheet.
 #[derive(Debug, Clone, Default)]
 pub struct StyleSheet {
     pub rules: Vec<StyleRule>,
+    /// @keyframes definitions, keyed by animation name.
+    pub keyframes: HashMap<String, Vec<Keyframe>>,
 }
 
 /// A single CSS rule: selectors + declarations.
@@ -40,6 +43,8 @@ pub enum Selector {
     AttributeEndsWith(String, String),
     /// [attr*=value] — matches if attribute contains value
     AttributeSubstring(String, String),
+    /// [attr|=value] — matches if attribute equals value or starts with `value-`
+    AttributeDashEquals(String, String),
     /// descendant combinator: A B
     Descendant(Box<Selector>, Box<Selector>),
     /// child combinator: A > B
@@ -75,6 +80,7 @@ pub enum SimpleSelector {
     AttributeStartsWith(String, String),
     AttributeEndsWith(String, String),
     AttributeSubstring(String, String),
+    AttributeDashEquals(String, String),
     FirstChild,
     LastChild,
     NthChild(Nth),
@@ -117,7 +123,7 @@ pub struct Declaration {
 }
 
 /// The value of a declaration — can be a single value or a list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DeclarationValue {
     Color(Color),
     Length(Length),
@@ -157,6 +163,9 @@ impl DeclarationValue {
         match self {
             DeclarationValue::String(s) => Some(s),
             DeclarationValue::Identify(s) => Some(s),
+            // Raw values (url(...), grid lines like "1 / 3", …) are usable as
+            // strings so properties such as background-image keep working.
+            DeclarationValue::Raw(s) => Some(s),
             _ => None,
         }
     }
@@ -173,6 +182,7 @@ impl DeclarationValue {
 /// Parse a CSS stylesheet from a string.
 pub fn parse_stylesheet(css: &str) -> StyleSheet {
     let mut rules = Vec::new();
+    let mut keyframes: HashMap<String, Vec<Keyframe>> = HashMap::new();
     let mut remaining = css;
 
     while !remaining.trim().is_empty() {
@@ -193,10 +203,49 @@ pub fn parse_stylesheet(css: &str) -> StyleSheet {
 
         // Find the next rule: either @rule or selector { ... }
         if remaining.starts_with('@') {
-            // At-rule — skip for now (we handle @media, @keyframes separately)
+            // @keyframes: parse the inner keyframe blocks.
+            let name_match = remaining
+                .strip_prefix("@keyframes")
+                .or_else(|| remaining.strip_prefix("@-webkit-keyframes"));
+            if let Some(after_name) = name_match {
+                if let Some(brace) = after_name.find('{') {
+                    let name = after_name[..brace].trim().to_string();
+                    // Find the matching closing brace for the block.
+                    let mut depth = 1;
+                    let mut close = brace + 1;
+                    for (i, c) in after_name[brace + 1..].char_indices() {
+                        match c {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close = brace + 1 + i;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if depth == 0 {
+                        let frames = parse_keyframes_block(&after_name[brace + 1..close]);
+                        keyframes.insert(name, frames);
+                        remaining = &after_name[close + 1..];
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            // Other at-rules (@media, @font-face, …): skip the whole block.
             if let Some(brace) = remaining.find('{') {
                 if let Some(close) = remaining[brace..].find('}') {
-                    remaining = &remaining[brace + close + 1..];
+                    let mut rest = remaining[brace + close + 1..].trim_start();
+                    // Skip the at-rule's own closing brace (e.g. @media) so it
+                    // is not glued onto the next selector.
+                    while let Some(stripped) = rest.strip_prefix('}') {
+                        rest = stripped.trim_start();
+                    }
+                    remaining = rest;
                     continue;
                 }
             }
@@ -230,14 +279,14 @@ pub fn parse_stylesheet(css: &str) -> StyleSheet {
             break; // Unbalanced braces
         }
 
-        let declarations_text = &remaining[brace_pos + 1..close_pos];
+        let declarations_text = strip_css_comments(&remaining[brace_pos + 1..close_pos]);
         remaining = &remaining[close_pos + 1..];
 
         // Parse selectors (comma-separated)
         let selectors = parse_selector_list(selector_text);
 
         // Parse declarations
-        let declarations = parse_declarations(declarations_text);
+        let declarations = parse_declarations(&declarations_text);
 
         if !selectors.is_empty() && !declarations.is_empty() {
             rules.push(StyleRule {
@@ -247,7 +296,83 @@ pub fn parse_stylesheet(css: &str) -> StyleSheet {
         }
     }
 
-    StyleSheet { rules }
+    StyleSheet { rules, keyframes }
+}
+
+/// Parse the body of an @keyframes block: `from { … } 50% { … } to { … }`.
+fn parse_keyframes_block(body: &str) -> Vec<Keyframe> {
+    let mut frames = Vec::new();
+    let mut remaining = body;
+
+    while !remaining.trim().is_empty() {
+        remaining = remaining.trim_start();
+        if remaining.is_empty() {
+            break;
+        }
+        // Skip stray comments between frames.
+        if remaining.starts_with("/*") {
+            match remaining.find("*/") {
+                Some(end) => {
+                    remaining = &remaining[end + 2..];
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let Some(brace) = remaining.find('{') else {
+            break;
+        };
+        let selector = remaining[..brace].trim().to_string();
+        let Some(close_rel) = remaining[brace..].find('}') else {
+            break;
+        };
+        let declarations_text = strip_css_comments(&remaining[brace + 1..brace + close_rel]);
+        remaining = &remaining[brace + close_rel + 1..];
+
+        let declarations = parse_declarations(&declarations_text);
+        if !declarations.is_empty() {
+            frames.push(Keyframe {
+                selector,
+                declarations,
+            });
+        }
+    }
+
+    frames.sort_by(|a, b| {
+        keyframe_progress(&a.selector).total_cmp(&keyframe_progress(&b.selector))
+    });
+    frames
+}
+
+/// Convert a keyframe selector ("from", "to", "50%") into a 0.0–1.0 progress value.
+pub fn keyframe_progress(selector: &str) -> f32 {
+    let s = selector.trim().to_lowercase();
+    match s.as_str() {
+        "from" => 0.0,
+        "to" => 1.0,
+        _ => s
+            .strip_suffix('%')
+            .and_then(|n| n.trim().parse::<f32>().ok())
+            .map(|n| (n / 100.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+    }
+}
+
+/// Remove /* … */ comments from a declaration block.
+fn strip_css_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("*/") {
+            Some(end) => rest = &rest[start + end + 2..],
+            None => {
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Parse a comma-separated list of selectors.
@@ -256,6 +381,12 @@ fn parse_selector_list(s: &str) -> Vec<Selector> {
         .into_iter()
         .filter_map(|sel| parse_selector(sel.trim()))
         .collect()
+}
+
+/// Parse a comma-separated selector list from a caller-supplied string.
+/// Returns an empty vector when no selector can be parsed.
+pub fn parse_selector_list_str(s: &str) -> Vec<Selector> {
+    parse_selector_list(s)
 }
 
 /// Parse a single selector string.
@@ -364,37 +495,34 @@ fn parse_complex_selector(parts: &[CombinatorPart]) -> Option<Selector> {
     let mut i = 0;
 
     while i < parts.len() {
-        match &parts[i] {
-            CombinatorPart::Selector(sel_str) => {
-                let sel = parse_compound_selector(sel_str).map(Selector::Compound)?;
-                result = Some(match result {
-                    None => sel,
-                    Some(prev) => {
-                        // Look at the combinator that preceded this selector
-                        // (it would be at i-1 if i > 0)
-                        if i > 0 {
-                            match &parts[i - 1] {
-                                CombinatorPart::Descendant => {
-                                    Selector::Descendant(Box::new(prev), Box::new(sel))
-                                }
-                                CombinatorPart::Child => {
-                                    Selector::Child(Box::new(prev), Box::new(sel))
-                                }
-                                CombinatorPart::AdjacentSibling => {
-                                    Selector::AdjacentSibling(Box::new(prev), Box::new(sel))
-                                }
-                                CombinatorPart::GeneralSibling => {
-                                    Selector::GeneralSibling(Box::new(prev), Box::new(sel))
-                                }
-                                CombinatorPart::Selector(_) => prev, // shouldn't happen
+        if let CombinatorPart::Selector(sel_str) = &parts[i] {
+            let sel = parse_compound_selector(sel_str).map(Selector::Compound)?;
+            result = Some(match result {
+                None => sel,
+                Some(prev) => {
+                    // Look at the combinator that preceded this selector
+                    // (it would be at i-1 if i > 0)
+                    if i > 0 {
+                        match &parts[i - 1] {
+                            CombinatorPart::Descendant => {
+                                Selector::Descendant(Box::new(prev), Box::new(sel))
                             }
-                        } else {
-                            prev
+                            CombinatorPart::Child => {
+                                Selector::Child(Box::new(prev), Box::new(sel))
+                            }
+                            CombinatorPart::AdjacentSibling => {
+                                Selector::AdjacentSibling(Box::new(prev), Box::new(sel))
+                            }
+                            CombinatorPart::GeneralSibling => {
+                                Selector::GeneralSibling(Box::new(prev), Box::new(sel))
+                            }
+                            CombinatorPart::Selector(_) => prev, // shouldn't happen
                         }
+                    } else {
+                        prev
                     }
-                });
-            }
-            _ => {}
+                }
+            });
         }
         i += 1;
     }
@@ -550,12 +678,13 @@ fn parse_compound_selector(s: &str) -> Option<Vec<SimpleSelector>> {
 
 fn parse_attribute_selector(content: &str) -> Option<SimpleSelector> {
     let content = content.trim();
-    // Check for operators
+    // Check for operators (longest match first so `~=` is not read as `=`)
     for (op, constructor) in [
         ("~=", SimpleSelector::AttributeIncludes as fn(String, String) -> SimpleSelector),
         ("^=", SimpleSelector::AttributeStartsWith),
         ("$=", SimpleSelector::AttributeEndsWith),
         ("*=", SimpleSelector::AttributeSubstring),
+        ("|=", SimpleSelector::AttributeDashEquals),
         ("=", SimpleSelector::AttributeEquals),
     ] {
         if let Some(pos) = content.find(op) {
@@ -614,11 +743,6 @@ fn parse_declarations(s: &str) -> Vec<Declaration> {
             continue;
         }
 
-        // Skip comments
-        if decl_str.starts_with("/*") {
-            continue;
-        }
-
         let Some(colon_pos) = decl_str.find(':') else {
             continue;
         };
@@ -659,10 +783,9 @@ pub fn parse_declaration_value(s: &str) -> DeclarationValue {
     // CSS variable reference: var(--name) or var(--name, fallback)
     if s.starts_with("var(") {
         if let Some(end) = s.rfind(')') {
-            let inner = &s[4..end];
-            let parts: Vec<&str> = inner.splitn(2, ',').collect();
-            let var_name = parts[0].trim().to_string();
-            return DeclarationValue::Variable(var_name);
+            // Keep the full inner text so the fallback survives; the resolver
+            // splits on the first comma.
+            return DeclarationValue::Variable(s[4..end].trim().to_string());
         }
     }
 
@@ -759,7 +882,7 @@ pub fn parse_declaration_value(s: &str) -> DeclarationValue {
 }
 
 /// Split a string by a delimiter, but not inside brackets, parens, or quotes.
-fn split_top_level(s: &str, delimiter: char) -> Vec<String> {
+pub(crate) fn split_top_level(s: &str, delimiter: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut bracket_depth = 0;
@@ -817,5 +940,159 @@ impl StyleSheet {
     pub fn from_file(path: &str) -> anyhow::Result<StyleSheet> {
         let css = std::fs::read_to_string(path)?;
         Ok(parse_stylesheet(&css))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_basic_rule() {
+        let sheet = StyleSheet::parse(".box { color: red; width: 100px; }");
+        assert_eq!(sheet.rules.len(), 1);
+        let rule = &sheet.rules[0];
+        assert_eq!(rule.selectors.len(), 1);
+        assert_eq!(rule.declarations.len(), 2);
+        assert_eq!(rule.declarations[0].property, "color");
+        assert_eq!(rule.declarations[1].property, "width");
+    }
+
+    #[test]
+    fn parse_with_comments_and_important() {
+        let sheet = StyleSheet::parse(
+            "/* leading comment */
+             a { /* inner */ color: red !important; margin: 0 auto; }",
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        let decls = &sheet.rules[0].declarations;
+        assert_eq!(decls.len(), 2);
+        assert!(decls[0].important);
+        assert!(!decls[1].important);
+        assert_eq!(decls[1].property, "margin");
+    }
+
+    #[test]
+    fn selector_types() {
+        let selectors = parse_selector_list_str("#id, .cls, div, .a.b, div > p, [href], [lang|=en]");
+        assert_eq!(selectors.len(), 7);
+    }
+
+    #[test]
+    fn attribute_operators() {
+        let s = parse_selector_list_str("[data-x~='a b']").pop().unwrap();
+        let Selector::Compound(items) = s else { panic!("compound") };
+        assert!(matches!(
+            items[0],
+            SimpleSelector::AttributeIncludes(ref n, _) if n == "data-x"
+        ));
+
+        let s = parse_selector_list_str("[lang|=en]").pop().unwrap();
+        let Selector::Compound(items) = s else { panic!("compound") };
+        assert!(matches!(items[0], SimpleSelector::AttributeDashEquals(..)));
+
+        // |= must not be misread as =
+        let s = parse_selector_list_str("[a=b]").pop().unwrap();
+        let Selector::Compound(items) = s else { panic!("compound") };
+        assert!(matches!(items[0], SimpleSelector::AttributeEquals(..)));
+    }
+
+    #[test]
+    fn nth_expressions() {
+        let nth = |s: &str| {
+            parse_selector_list_str(&format!(":nth-child({})", s))
+                .pop()
+                .map(|sel| match sel {
+                    Selector::Compound(items) => match items[0] {
+                        SimpleSelector::NthChild(ref n) => n.clone(),
+                        ref other => panic!("expected nth, got {:?}", other),
+                    },
+                    other => panic!("expected compound, got {:?}", other),
+                })
+        };
+        assert_eq!(nth("odd"), Some(Nth::Odd));
+        assert_eq!(nth("even"), Some(Nth::Even));
+        assert_eq!(nth("2n+1"), Some(Nth::AnPlusB { a: 2, b: 1 }));
+        assert_eq!(nth("-n+3"), Some(Nth::AnPlusB { a: -1, b: 3 }));
+        assert_eq!(nth("5"), Some(Nth::AnPlusB { a: 0, b: 5 }));
+
+        assert!(Nth::AnPlusB { a: 2, b: 1 }.matches(0)); // 1st = 2*0+1
+        assert!(!Nth::AnPlusB { a: 2, b: 1 }.matches(1)); // 2nd
+        assert!(Nth::AnPlusB { a: 2, b: 1 }.matches(2)); // 3rd
+        assert!(Nth::AnPlusB { a: -1, b: 3 }.matches(0));
+        assert!(Nth::AnPlusB { a: -1, b: 3 }.matches(2));
+        assert!(!Nth::AnPlusB { a: -1, b: 3 }.matches(3));
+    }
+
+    #[test]
+    fn var_reference_keeps_fallback() {
+        let v = parse_declaration_value("var(--missing, #ff0000)");
+        // The fallback must survive so the resolver can use it.
+        assert_eq!(
+            v,
+            DeclarationValue::Variable("--missing, #ff0000".to_string())
+        );
+    }
+
+    #[test]
+    fn keyframes_are_parsed() {
+        let sheet = StyleSheet::parse(
+            "@keyframes pulse {
+                from { background-color: #0f3460; }
+                50% { background-color: #123456; }
+                to { background-color: #e94560; }
+            }
+            .x { color: red; }",
+        );
+        assert_eq!(sheet.rules.len(), 1, "regular rule still parsed");
+        let frames = sheet.keyframes.get("pulse").expect("keyframes recorded");
+        assert_eq!(frames.len(), 3);
+        // Sorted by progress.
+        assert_eq!(keyframe_progress(&frames[0].selector), 0.0);
+        assert_eq!(keyframe_progress(&frames[2].selector), 1.0);
+        assert_eq!(frames[1].declarations[0].property, "background-color");
+    }
+
+    #[test]
+    fn keyframe_progress_conversion() {
+        assert_eq!(keyframe_progress("from"), 0.0);
+        assert_eq!(keyframe_progress("to"), 1.0);
+        assert_eq!(keyframe_progress("50%"), 0.5);
+        assert_eq!(keyframe_progress("12.5%"), 0.125);
+    }
+
+    #[test]
+    fn at_media_rules_are_skipped_without_breaking_parsing() {
+        let sheet = StyleSheet::parse(
+            "@media screen { .a { color: red; } }
+             .b { color: blue; }",
+        );
+        // .b must survive the @media skip.
+        let found_b = sheet.rules.iter().any(|r| {
+            r.selectors.iter().any(|s| {
+                matches!(s, Selector::Compound(items)
+                    if items.iter().any(|i| matches!(i, SimpleSelector::Class(c) if c == "b")))
+            })
+        });
+        assert!(found_b, ".b rule must survive the @media block: {:?}", sheet.rules);
+    }
+
+    #[test]
+    fn raw_values_parse() {
+        // url() values fall through to Raw but are still usable as strings.
+        let v = parse_declaration_value("url(images/bg.png)");
+        assert_eq!(v.as_string(), Some("url(images/bg.png)"));
+    }
+
+    #[test]
+    fn multiple_declarations_same_property() {
+        let sheet = StyleSheet::parse("a { color: red; color: blue; }");
+        let rule = &sheet.rules[0];
+        assert_eq!(rule.declarations.len(), 2);
+        // Source order: the later value is the one that wins when applied.
+        assert!(matches!(
+            rule.declarations[1].value,
+            DeclarationValue::Color(c) if c == Color::BLUE
+        ));
     }
 }

@@ -12,16 +12,19 @@ fn main() -> Result<()> {
         eprintln!();
         eprintln!("Commands:");
         eprintln!("  ping                                    Check if renderer is alive");
-        eprintln!("  set-style <selector> <prop> <value>     Set a CSS property");
+        eprintln!("  set-style <selector> <prop> <value>     Set a CSS property (live)");
         eprintln!("  set-attr <selector> <name> <value>      Set an HTML attribute");
         eprintln!("  get-style <selector>                    Get computed style");
         eprintln!("  get-rect <selector>                     Get bounding rect");
-        eprintln!("  listen <selector> <event> <cmd> [args]  Register event listener");
+        eprintln!("  navigate <file.html>                    Load another HTML file");
+        eprintln!("  listen <selector> <event> <cmd> [args]  Run <cmd> when <event> fires");
+        eprintln!("  remove-listener <selector> <event>      Remove event listeners");
         eprintln!();
         eprintln!("Examples:");
         eprintln!("  shm-cli 1234 ping");
         eprintln!("  shm-cli 1234 set-style '#myid' background-color red");
         eprintln!("  shm-cli 1234 set-style '.box' opacity 0.5");
+        eprintln!("  shm-cli 1234 listen '.box' click set-style '.box' background-color gold");
         std::process::exit(1);
     }
 
@@ -71,6 +74,39 @@ fn main() -> Result<()> {
                 selector: args[3].clone(),
             }
         }
+        "navigate" => {
+            if args.len() < 4 {
+                eprintln!("Usage: shm-cli <pid> navigate <file.html>");
+                std::process::exit(1);
+            }
+            Command::Navigate {
+                url: args[3].clone(),
+            }
+        }
+        "listen" => {
+            // listen <selector> <event> <cmd> [args...]
+            if args.len() < 6 {
+                eprintln!("Usage: shm-cli <pid> listen <selector> <event> <command> [args...]");
+                eprintln!("Example: shm-cli 1234 listen '.box' click set-style '.box' background-color gold");
+                std::process::exit(1);
+            }
+            let inner = build_command(&args[5..])?;
+            Command::AddEventListener {
+                selector: args[3].clone(),
+                event: args[4].clone(),
+                command: Box::new(inner),
+            }
+        }
+        "remove-listener" => {
+            if args.len() < 5 {
+                eprintln!("Usage: shm-cli <pid> remove-listener <selector> <event>");
+                std::process::exit(1);
+            }
+            Command::RemoveEventListener {
+                selector: args[3].clone(),
+                event: args[4].clone(),
+            }
+        }
         _ => {
             eprintln!("Unknown command: {}", subcommand);
             std::process::exit(1);
@@ -80,10 +116,15 @@ fn main() -> Result<()> {
     match send_command(&socket_path, &command) {
         Ok(Response::Ok) => println!("OK"),
         Ok(Response::Pong) => println!("Pong! Renderer is alive (pid={})", pid),
-        Ok(Response::Error { message }) => eprintln!("Error: {}", message),
+        Ok(Response::Error { message }) => {
+            eprintln!("Error: {}", message);
+            std::process::exit(1);
+        }
         Ok(Response::ComputedStyle { properties }) => {
-            for (k, v) in properties {
-                println!("  {} = {}", k, v);
+            let mut keys: Vec<&String> = properties.keys().collect();
+            keys.sort();
+            for k in keys {
+                println!("  {} = {}", k, properties[k]);
             }
         }
         Ok(Response::BoundingRect {
@@ -103,4 +144,73 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Build an inner command from CLI arguments (used by `listen`).
+fn build_command(args: &[String]) -> Result<Command> {
+    let name = args
+        .first()
+        .map(|s| s.as_str())
+        .ok_or_else(|| anyhow::anyhow!("listen needs a command to run"))?;
+
+    let command = match name {
+        "ping" => Command::Ping,
+        "set-style" => {
+            if args.len() < 4 {
+                anyhow::bail!("set-style needs <selector> <property> <value>");
+            }
+            Command::SetStyle {
+                selector: args[1].clone(),
+                property: args[2].clone(),
+                value: args[3..].join(" "),
+            }
+        }
+        "set-attr" => {
+            if args.len() < 4 {
+                anyhow::bail!("set-attr needs <selector> <name> <value>");
+            }
+            Command::SetAttribute {
+                selector: args[1].clone(),
+                name: args[2].clone(),
+                value: args[3..].join(" "),
+            }
+        }
+        "get-style" => {
+            if args.len() < 2 {
+                anyhow::bail!("get-style needs <selector>");
+            }
+            Command::GetComputedStyle {
+                selector: args[1].clone(),
+            }
+        }
+        "get-rect" => {
+            if args.len() < 2 {
+                anyhow::bail!("get-rect needs <selector>");
+            }
+            Command::GetBoundingRect {
+                selector: args[1].clone(),
+            }
+        }
+        "navigate" => {
+            if args.len() < 2 {
+                anyhow::bail!("navigate needs <file>");
+            }
+            Command::Navigate {
+                url: args[1].clone(),
+            }
+        }
+        "listen" => {
+            if args.len() < 4 {
+                anyhow::bail!("nested listen needs <selector> <event> <command>");
+            }
+            let inner = build_command(&args[3..])?;
+            Command::AddEventListener {
+                selector: args[1].clone(),
+                event: args[2].clone(),
+                command: Box::new(inner),
+            }
+        }
+        other => anyhow::bail!("unknown command for listener: {}", other),
+    };
+    Ok(command)
 }

@@ -167,3 +167,28 @@ pub fn text_content(handle: &Handle) -> String {
         }
     }
 }
+
+/// Collect the direct text children of an element, trimmed and joined with a
+/// single space. Mirrors exactly what the renderer draws for the element's
+/// own text, so layout height estimates and rendered text stay in sync.
+pub fn direct_text(handle: &Handle) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for child in children(handle) {
+        if let Some(text) = get_text(&child) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+/// Get the parent of a node, if it is still alive.
+/// Reads the parent Cell safely by taking the value out and putting it back.
+pub fn element_parent_handle(handle: &Handle) -> Option<Handle> {
+    let parent = handle.parent.take();
+    let result = parent.as_ref().and_then(|w| w.upgrade());
+    handle.parent.set(parent);
+    result
+}
