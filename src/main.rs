@@ -60,6 +60,12 @@ fn main() -> Result<()> {
     let mut canvas = render::create_window(&sdl_context, "sdl2htmlmaniac", 800, 600)
         .map_err(|e| anyhow!("Window creation failed: {}", e))?;
 
+    // Without this SDL never emits `TextInput`, so typed characters would be
+    // lost in in-page text fields.
+    if let Ok(video) = sdl_context.video() {
+        video.text_input().start();
+    }
+
     let pid = std::process::id();
     let ipc_server = IpcServer::new(pid);
     let socket_path = ipc_server.socket_name().to_string();
@@ -84,7 +90,7 @@ fn main() -> Result<()> {
         }
         {
             let mut renderer = render::Renderer::new(&mut canvas);
-    app.register_web_fonts(&mut renderer);
+            app.register_web_fonts(&mut renderer);
             renderer.render(&app.layout, &app.ctx, app.scroll_y);
         }
         save_screenshot(&mut canvas, &path)?;
@@ -1598,7 +1604,7 @@ fn save_screenshot(canvas: &mut sdl2::render::Canvas<sdl2::video::Window>, path:
     let lower = path.to_lowercase();
     if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         // ABGR8888 in little-endian memory is already R,G,B,A byte order.
-        image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
+        image::save_buffer(path, &pixels, width, height, image::ExtendedColorType::Rgba8)
             .map_err(|e| anyhow!("cannot save screenshot: {}", e))?;
         return Ok(());
     }

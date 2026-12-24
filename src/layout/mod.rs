@@ -1866,9 +1866,10 @@ fn parse_item_placement(
             }
         } else {
             let parts = split_grid_commas(&area.replace('/', ","));
-            let part = |i: usize| parts.get(i).map(|s| s.clone()).unwrap_or_default();
-            let (row, row_span) = parse_grid_axis(&part(0), Some(&part(2)), areas, true);
-            let (col, col_span) = parse_grid_axis(&part(1), Some(&part(3)), areas, false);
+            let part = |i: usize| parts.get(i).cloned().unwrap_or_default();
+            let (row_start, col_start, row_end, col_end) = (part(0), part(1), part(2), part(3));
+            let (row, row_span) = parse_grid_axis(&row_start, Some(row_end.as_str()), areas, true);
+            let (col, col_span) = parse_grid_axis(&col_start, Some(col_end.as_str()), areas, false);
             placement.row = row;
             placement.row_span = row_span.max(1);
             placement.col = col;
