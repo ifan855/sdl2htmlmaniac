@@ -13,7 +13,8 @@ use sdl2::video::{Window, WindowContext};
 
 use crate::assets::{extract_urls, render_gradient, DecodedImage};
 use crate::css::{
-    BackgroundSize, Color, Display, Length, Overflow, Transform, Visibility,
+    BackgroundSize, BorderStyle, Color, Display, Length, Overflow, Position, Transform,
+    Visibility,
 };
 use crate::html;
 use crate::layout::replaced::current_video_frame;
@@ -41,13 +42,18 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Register an `@font-face` source for the document's fonts.
+    pub fn register_font_face(&mut self, family: &str, data: Vec<u8>) {
+        self.fonts.register_font(family, data);
+    }
+
     /// Render the entire layout tree.
     pub fn render(&mut self, root: &LayoutBox, ctx: &LayoutContext, scroll_y: f32) {
         let bg = root.style.background_color;
         if bg.a > 0.0 {
             self.canvas.set_draw_color(bg.to_sdl2_color());
         } else {
-            self.canvas.set_draw_color(SdlColor::RGB(30, 30, 30));
+            self.canvas.set_draw_color(SdlColor::RGB(255, 255, 255));
         }
         self.canvas.clear();
         render_box(
@@ -58,9 +64,199 @@ impl<'a> Renderer<'a> {
             ctx,
             0.0,
             -scroll_y,
+            scroll_y,
         );
+
+        // Paint a scrollbar when the document overflows the viewport.
+        let content_height = root.rect.max_y();
+        if content_height > ctx.viewport_height + 1.0 && ctx.viewport_width > 24.0 {
+            let track_w = 13.0f32;
+            let track_x = ctx.viewport_width - track_w;
+            self.canvas.set_blend_mode(BlendMode::Blend);
+            self.canvas.set_draw_color(SdlColor::RGBA(0, 0, 0, 16));
+            let _ = self.canvas.fill_rect(SdlRect::new(
+                track_x as i32,
+                0,
+                track_w as u32,
+                ctx.viewport_height as u32,
+            ));
+            let max_scroll = (content_height - ctx.viewport_height).max(1.0);
+            let thumb_h = (ctx.viewport_height / content_height * ctx.viewport_height)
+                .max(28.0)
+                .min(ctx.viewport_height);
+            let thumb_y = (scroll_y.clamp(0.0, max_scroll) / max_scroll)
+                * (ctx.viewport_height - thumb_h).max(0.0);
+            self.canvas.set_draw_color(SdlColor::RGBA(0, 0, 0, 90));
+            let _ = self.canvas.fill_rect(SdlRect::new(
+                (track_x + 3.0) as i32,
+                thumb_y as i32,
+                (track_w - 6.0).max(1.0) as u32,
+                thumb_h as u32,
+            ));
+        }
+
         self.canvas.present();
     }
+}
+
+/// Paint the tick/dot of a checked checkbox or radio button.
+fn draw_check_indicator(
+    canvas: &mut Canvas<Window>,
+    layout_box: &LayoutBox,
+    ctx: &LayoutContext,
+    ox: f32,
+    oy: f32,
+) {
+    if html::get_attribute(&layout_box.element, "checked").is_none() {
+        return;
+    }
+    if html::tag_name(&layout_box.element).as_deref() != Some("input") {
+        return;
+    }
+    let kind = html::get_attribute(&layout_box.element, "type")
+        .unwrap_or_default()
+        .to_lowercase();
+    if kind != "checkbox" && kind != "radio" {
+        return;
+    }
+    let content = layout_box.content_rect(ctx);
+    let (w, h) = (content.width(), content.height());
+    if w <= 2.0 || h <= 2.0 {
+        return;
+    }
+    let x0 = content.origin.x + ox;
+    let y0 = content.origin.y + oy;
+    canvas.set_blend_mode(BlendMode::Blend);
+    canvas.set_draw_color(SdlColor::RGBA(24, 24, 24, 255));
+    if kind == "radio" {
+        let cx = x0 + w / 2.0;
+        let cy = y0 + h / 2.0;
+        let r = (w.min(h) / 2.0 - 1.0).max(1.0);
+        let steps = r.max(1.0) as i32;
+        for i in -steps..=steps {
+            let dy = i as f32;
+            let half = (r * r - dy * dy).max(0.0).sqrt();
+            let _ = canvas.fill_rect(SdlRect::new(
+                (cx - half) as i32,
+                (cy + dy) as i32,
+                (half * 2.0).max(1.0) as u32,
+                1,
+            ));
+        }
+        return;
+    }
+    // Checkmark drawn as two thick strokes.
+    let thickness = (w / 7.0).max(1.0);
+    let mut stroke = |x1: f32, y1: f32, x2: f32, y2: f32| {
+        let steps = (((x2 - x1).abs() + (y2 - y1).abs()) as i32).max(1);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let px = x1 + (x2 - x1) * t;
+            let py = y1 + (y2 - y1) * t;
+            let _ = canvas.fill_rect(SdlRect::new(
+                px as i32,
+                py as i32,
+                thickness.max(1.0) as u32,
+                thickness.max(1.0) as u32,
+            ));
+        }
+    };
+    stroke(x0 + w * 0.2, y0 + h * 0.52, x0 + w * 0.42, y0 + h * 0.78);
+    stroke(x0 + w * 0.42, y0 + h * 0.78, x0 + w * 0.8, y0 + h * 0.24);
+}
+
+/// Fill fraction for `<progress>` / `<meter>`, plus a colour hint.
+fn progress_fraction(element: &html::Handle) -> Option<(f32, &'static str)> {
+    let tag = html::tag_name(element)?;
+    if tag != "progress" && tag != "meter" {
+        return None;
+    }
+    let number = |name: &str| -> Option<f32> {
+        html::get_attribute(element, name).and_then(|v| v.trim().parse::<f32>().ok())
+    };
+    let value = number("value");
+    let min = number("min").unwrap_or(0.0);
+    let max = number("max").unwrap_or(1.0);
+    let span = (max - min).abs().max(f32::EPSILON);
+    match tag.as_str() {
+        "progress" => {
+            let fraction = match value {
+                Some(v) => ((v - min) / span).clamp(0.0, 1.0),
+                // Indeterminate progress: show a partial bar.
+                None => 0.3,
+            };
+            Some((fraction, "progress"))
+        }
+        _ => {
+            let fraction = ((value.unwrap_or(min) - min) / span).clamp(0.0, 1.0);
+            let low = number("low");
+            let high = number("high");
+            let kind = if let Some(low) = low {
+                if fraction * span + min < low {
+                    "meter-low"
+                } else if let Some(high) = high {
+                    if fraction * span + min > high {
+                        "meter-high"
+                    } else {
+                        "meter"
+                    }
+                } else {
+                    "meter"
+                }
+            } else {
+                "meter"
+            };
+            Some((fraction, kind))
+        }
+    }
+}
+
+/// Vertical displacement for a `position: sticky` box at the current scroll
+/// offset, in document pixels (positive moves down).
+fn sticky_shift(layout_box: &LayoutBox, ctx: &LayoutContext, scroll_y: f32) -> f32 {
+    let style = &layout_box.style;
+    let font_px = layout_box.font_px(ctx);
+    let viewport = PixelRect::new(
+        crate::layout::PixelPoint::new(0.0, 0.0),
+        crate::layout::PixelSize::new(ctx.viewport_width, ctx.viewport_height),
+    );
+    let container = layout_box.sticky_container.unwrap_or(viewport);
+    let box_top = layout_box.rect.origin.y;
+    let box_h = layout_box.rect.height();
+
+    let resolve_offset = |len: &Length| -> Option<f32> {
+        match len {
+            Length::Auto | Length::None => None,
+            other => Some(other.clone().to_px(
+                font_px,
+                ctx.root_font_size,
+                ctx.viewport_width,
+                ctx.viewport_height,
+                container.width(),
+            )),
+        }
+    };
+
+    let mut shift = 0.0f32;
+    if let Some(top) = resolve_offset(&style.top) {
+        // Viewport-space top edge of the box (without any shift).
+        let viewport_top = box_top - scroll_y;
+        if viewport_top < top {
+            shift = top - viewport_top;
+        }
+    } else if let Some(bottom) = resolve_offset(&style.bottom) {
+        let viewport_bottom = box_top - scroll_y + box_h;
+        let limit = ctx.viewport_height - bottom;
+        if viewport_bottom > limit {
+            shift = limit - viewport_bottom;
+        }
+    }
+    if shift == 0.0 {
+        return 0.0;
+    }
+    // Never escape the containing block.
+    let max_down = container.max_y() - box_top - box_h;
+    shift.clamp(0.0, max_down.max(0.0))
 }
 
 /// Paint one layout box and its children (including text runs and markers).
@@ -72,6 +268,7 @@ fn render_box(
     ctx: &LayoutContext,
     ox: f32,
     oy: f32,
+    scroll_y: f32,
 ) {
     let style = &layout_box.style;
     if layout_box.anonymous {
@@ -109,7 +306,7 @@ fn render_box(
                     tc.set_draw_color(SdlColor::RGBA(0, 0, 0, 0));
                     tc.clear();
                     render_box_flat(
-                        tc, textures, fonts, layout_box, ctx, local_ox, local_oy,
+                        tc, textures, fonts, layout_box, ctx, local_ox, local_oy, scroll_y,
                     );
                 });
                 if target_result.is_ok() {
@@ -137,7 +334,7 @@ fn render_box(
         }
     }
 
-    render_box_flat(canvas, textures, fonts, layout_box, ctx, ox, oy);
+    render_box_flat(canvas, textures, fonts, layout_box, ctx, ox, oy, scroll_y);
 }
 
 /// Paint the box without additional transform/opacity compositing.
@@ -149,10 +346,20 @@ fn render_box_flat(
     ctx: &LayoutContext,
     ox: f32,
     oy: f32,
+    scroll_y: f32,
 ) {
     let style = &layout_box.style;
     let opacity = style.opacity.clamp(0.0, 1.0);
     let rect = layout_box.rect;
+    // `position: fixed` stays put while the document scrolls; `sticky` is
+    // clamped between its static position and its containing block.
+    let oy = if style.position == Position::Fixed {
+        oy + scroll_y
+    } else if style.position == Position::Sticky {
+        oy - sticky_shift(layout_box, ctx, scroll_y)
+    } else {
+        oy
+    };
     let draw_x = rect.origin.x + ox;
     let draw_y = rect.origin.y + oy;
     let sdl_rect = SdlRect::new(
@@ -173,6 +380,44 @@ fn render_box_flat(
     paint_background_and_border(
         canvas, textures, layout_box, ctx, sdl_rect, radii, opacity,
     );
+
+    // `<progress>` / `<meter>` value fills.
+    if let Some((fraction, kind)) = progress_fraction(&layout_box.element) {
+        let content = layout_box.content_rect(ctx);
+        let bar_x = content.origin.x + ox + 2.0;
+        let bar_y = content.origin.y + oy + 2.0;
+        let bar_w = (content.width() - 4.0).max(0.0);
+        let bar_h = (content.height() - 4.0).max(0.0);
+        if bar_w > 0.0 && bar_h > 0.0 {
+            canvas.set_blend_mode(BlendMode::Blend);
+            canvas.set_draw_color(SdlColor::RGBA(228, 228, 228, 255));
+            let _ = canvas.fill_rect(SdlRect::new(
+                bar_x as i32,
+                bar_y as i32,
+                bar_w as u32,
+                bar_h as u32,
+            ));
+            let fill = fraction.clamp(0.0, 1.0);
+            if fill > 0.0 {
+                let color = match kind {
+                    "meter-low" => SdlColor::RGBA(214, 120, 60, 255),
+                    "meter-high" => SdlColor::RGBA(214, 60, 60, 255),
+                    "progress" => SdlColor::RGBA(46, 140, 230, 255),
+                    _ => SdlColor::RGBA(80, 170, 90, 255),
+                };
+                canvas.set_draw_color(color);
+                let _ = canvas.fill_rect(SdlRect::new(
+                    bar_x as i32,
+                    bar_y as i32,
+                    (bar_w * fill) as u32,
+                    bar_h as u32,
+                ));
+            }
+        }
+    }
+
+    // Checkbox ticks / radio dots (the `checked` attribute drives them).
+    draw_check_indicator(canvas, layout_box, ctx, ox, oy);
 
     // Outline (outside the border box).
     draw_outline(canvas, layout_box, ctx, draw_x, draw_y, opacity);
@@ -199,7 +444,7 @@ fn render_box_flat(
         );
         let inner_radii = inset_radii(radii, 0.0);
         draw_fitted_image(
-            canvas, textures, image, dest, &style.object_fit,
+            canvas, textures, image, dest, &style.object_fit, &style.object_position,
             inner_radii, opacity, None,
         );
     }
@@ -220,8 +465,31 @@ fn render_box_flat(
             crate::layout::PixelSize::new(content.width(), content.height()),
         );
         draw_fitted_image(
-            canvas, textures, &frame, dest, &style.object_fit,
+            canvas, textures, &frame, dest, &style.object_fit, &style.object_position,
             inset_radii(radii, 0.0), opacity, None,
+        );
+    }
+
+    // Generated content (::before / ::after), form-control values and any
+    // other text owned by the box itself rather than by an anonymous child.
+    if let Some(ref text) = layout_box.text_run {
+        let content = layout_box.content_rect(ctx);
+        let mut text_style = style.clone();
+        if layout_box.placeholder {
+            text_style.color = Color::rgba(117, 117, 117, 1.0);
+        }
+        draw_text_run(
+            canvas,
+            textures,
+            fonts,
+            text,
+            &text_style,
+            content.width(),
+            content.height(),
+            content.origin.x + ox,
+            content.origin.y + oy,
+            opacity,
+            ctx,
         );
     }
 
@@ -244,6 +512,8 @@ fn render_box_flat(
     let mut children: Vec<&LayoutBox> = layout_box.children.iter().collect();
     children.sort_by_key(|c| c.style.z_index);
 
+    // Children of a scrolled container are translated by its offset.
+    let child_oy = oy - layout_box.scroll_top;
     let clip = clip_rect_for_style(style, sdl_rect, ctx, font_px, layout_box);
     let previous_clip = canvas.clip_rect();
     if let Some(clip) = clip {
@@ -251,12 +521,12 @@ fn render_box_flat(
     }
     for child in &children {
         if child.style.z_index < 0 {
-            render_box(canvas, textures, fonts, child, ctx, ox, oy);
+            render_box(canvas, textures, fonts, child, ctx, ox, child_oy, scroll_y);
         }
     }
     for child in &children {
         if child.style.z_index >= 0 {
-            render_box(canvas, textures, fonts, child, ctx, ox, oy);
+            render_box(canvas, textures, fonts, child, ctx, ox, child_oy, scroll_y);
         }
     }
     canvas.set_clip_rect(previous_clip);
@@ -349,14 +619,30 @@ fn paint_background_and_border(
     let style = &layout_box.style;
     let font_px = layout_box.font_px(ctx);
     let bw = layout_box.rect.width();
-    let top_w = resolve_len(style.border_width.top.clone(), font_px, ctx, bw);
-    let right_w = resolve_len(style.border_width.right.clone(), font_px, ctx, bw);
-    let bottom_w = resolve_len(style.border_width.bottom.clone(), font_px, ctx, bw);
-    let left_w = resolve_len(style.border_width.left.clone(), font_px, ctx, bw);
-    let has_border = (top_w > 0.0 || right_w > 0.0 || bottom_w > 0.0 || left_w > 0.0)
-        && style.border_style != "none";
-    let has_bg = style.background_color.a > 0.0 || style.background_image.is_some() || layout_box.background_image.is_some();
+    let widths = [
+        resolve_len(style.border_width.top.clone(), font_px, ctx, bw),
+        resolve_len(style.border_width.right.clone(), font_px, ctx, bw),
+        resolve_len(style.border_width.bottom.clone(), font_px, ctx, bw),
+        resolve_len(style.border_width.left.clone(), font_px, ctx, bw),
+    ];
+    let styles = [
+        style.border_style_at(0),
+        style.border_style_at(1),
+        style.border_style_at(2),
+        style.border_style_at(3),
+    ];
+    let colors = [
+        style.border_color_at(0),
+        style.border_color_at(1),
+        style.border_color_at(2),
+        style.border_color_at(3),
+    ];
+    let has_border = widths.iter().any(|w| *w > 0.0) && styles.iter().any(|s| s.is_visible());
+    let uniform_solid = styles.iter().all(|s| *s == BorderStyle::Solid)
+        && colors.windows(2).all(|w| w[0] == w[1]);
+    let radii_zero = !any_positive(radii);
 
+    let (top_w, right_w, bottom_w, left_w) = (widths[0], widths[1], widths[2], widths[3]);
     let inner = SdlRect::new(
         rect.x() + left_w as i32,
         rect.y() + top_w as i32,
@@ -369,24 +655,181 @@ fn paint_background_and_border(
         (radii[2] - bottom_w.max(right_w)).max(0.0),
         (radii[3] - bottom_w.max(left_w)).max(0.0),
     ];
-
     let bg_color = apply_opacity(style.background_color, opacity);
-    if has_border {
-        let border = apply_opacity(style.border_color, opacity);
+
+    // `background-clip` decides how far the background color spreads.
+    let pad_t = resolve_len(style.padding.top.clone(), font_px, ctx, bw);
+    let pad_r = resolve_len(style.padding.right.clone(), font_px, ctx, bw);
+    let pad_b = resolve_len(style.padding.bottom.clone(), font_px, ctx, bw);
+    let pad_l = resolve_len(style.padding.left.clone(), font_px, ctx, bw);
+    let bg_rect = match style.background_clip.as_str() {
+        "padding-box" => inner,
+        "content-box" => SdlRect::new(
+            inner.x() + pad_l as i32,
+            inner.y() + pad_t as i32,
+            (inner.width() as i32 - pad_l as i32 - pad_r as i32).max(0) as u32,
+            (inner.height() as i32 - pad_t as i32 - pad_b as i32).max(0) as u32,
+        ),
+        _ => rect,
+    };
+    let bg_radii = if bg_rect.width() == rect.width() && bg_rect.height() == rect.height() {
+        radii
+    } else {
+        inner_radii
+    };
+
+    if !radii_zero && uniform_solid {
+        // Rounded box: paint the border ring, then punch out the padding box.
+        let border = apply_opacity(colors[0], opacity);
         fill_rounded(canvas, rect, radii, border.to_sdl2_color());
-        if has_bg {
-            let inner_rect = if any_positive(inner_radii) { inner } else { rect };
-            if bg_color.a > 0.0 {
-                fill_rounded(canvas, inner_rect, inner_radii, bg_color.to_sdl2_color());
-            }
+        if bg_color.a > 0.0 {
+            fill_rounded(canvas, inner, inner_radii, bg_color.to_sdl2_color());
         }
-    } else if has_bg && bg_color.a > 0.0 {
-        fill_rounded(canvas, rect, radii, bg_color.to_sdl2_color());
+        paint_background_image(canvas, textures, layout_box, ctx, inner, inner_radii, opacity);
+        return;
     }
 
-    // Background image / gradient inside the padding box (or border box).
-    if let Some(image) = paint_background_image(canvas, textures, layout_box, ctx, inner, inner_radii, opacity) {
-        let _ = image;
+    // Square corners, or per-side / dashed borders: background first, then
+    // each edge painted independently.
+    if bg_color.a > 0.0 {
+        fill_rounded(canvas, bg_rect, bg_radii, bg_color.to_sdl2_color());
+    }
+    paint_background_image(canvas, textures, layout_box, ctx, inner, inner_radii, opacity);
+    if has_border {
+        paint_border_sides(canvas, rect, widths, styles, colors, opacity);
+    }
+}
+
+/// Paint each border edge separately so per-side widths, colors and line
+/// styles (dashed, dotted, double, groove, …) are honoured.
+fn paint_border_sides(
+    canvas: &mut Canvas<Window>,
+    rect: SdlRect,
+    widths: [f32; 4],
+    styles: [BorderStyle; 4],
+    colors: [Color; 4],
+    opacity: f32,
+) {
+    let px = |v: f32| v.round().max(0.0) as i32;
+    let x = rect.x();
+    let y = rect.y();
+    let w = rect.width() as i32;
+    let h = rect.height() as i32;
+    let (top, right, bottom, left) = (px(widths[0]), px(widths[1]), px(widths[2]), px(widths[3]));
+    let inner_h = (h - top - bottom).max(0);
+    let inner_w = (w - left - right).max(0);
+
+    if top > 0 {
+        draw_border_edge(
+            canvas, x, y, w.max(0) as u32, top as u32, styles[0], colors[0], opacity, true,
+        );
+    }
+    if bottom > 0 {
+        draw_border_edge(
+            canvas, x, y + h - bottom, w.max(0) as u32, bottom as u32, styles[2], colors[2],
+            opacity, true,
+        );
+    }
+    if left > 0 {
+        draw_border_edge(
+            canvas, x, y + top, left as u32, inner_h as u32, styles[3], colors[3], opacity, false,
+        );
+    }
+    if right > 0 {
+        draw_border_edge(
+            canvas, x + w - right, y + top, right as u32, inner_h as u32, styles[1], colors[1],
+            opacity, false,
+        );
+    }
+    let _ = inner_w;
+}
+
+/// Lighten (`factor > 1`) or darken (`factor < 1`) a color.
+fn shade(color: Color, factor: f32) -> Color {
+    let f = |v: u8| (v as f32 * factor).clamp(0.0, 255.0) as u8;
+    Color::rgba(f(color.r), f(color.g), f(color.b), color.a)
+}
+
+/// Fill a rectangular segment of a border edge.
+fn border_segment(
+    canvas: &mut Canvas<Window>,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    offset: i32,
+    size: i32,
+    horizontal: bool,
+) {
+    if size <= 0 {
+        return;
+    }
+    if horizontal {
+        let _ = canvas.fill_rect(SdlRect::new(x + offset, y, size as u32, h));
+    } else {
+        let _ = canvas.fill_rect(SdlRect::new(x, y + offset, w, size as u32));
+    }
+}
+
+/// Draw one border edge, honouring its line style.
+#[allow(clippy::too_many_arguments)]
+fn draw_border_edge(
+    canvas: &mut Canvas<Window>,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    style: BorderStyle,
+    color: Color,
+    opacity: f32,
+    horizontal: bool,
+) {
+    if w == 0 || h == 0 || !style.is_visible() {
+        return;
+    }
+    let thickness = if horizontal { h as i32 } else { w as i32 };
+    let length = if horizontal { w as i32 } else { h as i32 };
+    canvas.set_draw_color(apply_opacity(color, opacity).to_sdl2_color());
+    match style {
+        BorderStyle::Dashed => {
+            let dash = (thickness * 2).max(3);
+            let gap = (thickness * 2).max(3);
+            let mut pos = 0;
+            while pos < length {
+                border_segment(
+                    canvas, x, y, w, h, pos, dash.min(length - pos), horizontal,
+                );
+                pos += dash + gap;
+            }
+        }
+        BorderStyle::Dotted => {
+            let step = (thickness * 2).max(3);
+            let mut pos = 0;
+            while pos < length {
+                border_segment(
+                    canvas, x, y, w, h, pos, thickness.min(length - pos), horizontal,
+                );
+                pos += step;
+            }
+        }
+        BorderStyle::Double => {
+            let third = (thickness / 3).max(1);
+            border_segment(canvas, x, y, w, h, 0, third, horizontal);
+            border_segment(
+                canvas, x, y, w, h, thickness - third, third, horizontal,
+            );
+        }
+        BorderStyle::Groove | BorderStyle::Inset => {
+            canvas.set_draw_color(apply_opacity(shade(color, 0.72), opacity).to_sdl2_color());
+            let _ = canvas.fill_rect(SdlRect::new(x, y, w, h));
+        }
+        BorderStyle::Ridge | BorderStyle::Outset => {
+            canvas.set_draw_color(apply_opacity(shade(color, 1.25), opacity).to_sdl2_color());
+            let _ = canvas.fill_rect(SdlRect::new(x, y, w, h));
+        }
+        _ => {
+            let _ = canvas.fill_rect(SdlRect::new(x, y, w, h));
+        }
     }
 }
 
@@ -466,7 +909,9 @@ fn paint_background_image(
                 crate::layout::PixelPoint::new(*x as f32, y as f32),
                 crate::layout::PixelSize::new(tile_w, tile_h),
             );
-            draw_fitted_image(canvas, textures, &scaled, dst, "fill", radii, opacity, Some(area));
+            draw_fitted_image(
+                canvas, textures, &scaled, dst, "fill", "center", radii, opacity, Some(area),
+            );
         }
     }
     canvas.set_clip_rect(prev_clip);
@@ -637,6 +1082,7 @@ fn draw_fitted_image(
     image: &DecodedImage,
     dest: PixelRect,
     object_fit: &str,
+    object_position: &str,
     radii: [f32; 4],
     opacity: f32,
     clip_area: Option<SdlRect>,
@@ -664,7 +1110,9 @@ fn draw_fitted_image(
         };
         let cw = (dw as f32 / scale).min(iw).max(1.0);
         let ch = (dh as f32 / scale).min(ih).max(1.0);
-        ((iw - cw) / 2.0, (ih - ch) / 2.0, cw, ch)
+        let fx = position_factor(object_position, 0);
+        let fy = position_factor(object_position, 1);
+        ((iw - cw) * fx, (ih - ch) * fy, cw, ch)
     } else {
         (0.0, 0.0, image.width as f32, image.height as f32)
     };
@@ -710,6 +1158,38 @@ fn draw_fitted_image(
         let _ = canvas.copy(&texture, None, dest_rect);
     }
     canvas.set_clip_rect(prev_clip);
+}
+
+/// Resolve one axis of `object-position` / `background-position` to 0..1.
+fn position_factor(position: &str, axis: usize) -> f32 {
+    let tokens: Vec<&str> = position.split_whitespace().collect();
+    let token = tokens
+        .get(axis)
+        .copied()
+        .or_else(|| tokens.first().copied())
+        .unwrap_or("center");
+    match token.to_lowercase().as_str() {
+        "left" | "top" => 0.0,
+        "right" | "bottom" => 1.0,
+        "center" => 0.5,
+        other => {
+            if let Some(percent) = other.strip_suffix('%') {
+                percent
+                    .trim()
+                    .parse::<f32>()
+                    .map(|v| (v / 100.0).clamp(0.0, 1.0))
+                    .unwrap_or(0.5)
+            } else if let Some(px) = other.strip_suffix("px") {
+                // Pixel offsets are relative to the top-left; approximate.
+                px.trim()
+                    .parse::<f32>()
+                    .map(|v| (v / 100.0).clamp(0.0, 1.0))
+                    .unwrap_or(0.5)
+            } else {
+                0.5
+            }
+        }
+    }
 }
 
 /// 0..1 alpha multiplier for rounded corners at an absolute pixel.
@@ -777,6 +1257,28 @@ fn draw_text_run(
     if text.is_empty() || opacity <= 0.0 {
         return;
     }
+    // `text-shadow`: paint offset copies under the real text first.
+    if let Some(ref shadow) = style.text_shadow {
+        let mut shadow_style = style.clone();
+        shadow_style.text_shadow = None;
+        for layer in crate::css::parser::split_top_level(shadow, ',') {
+            let (dx, dy, color) = parse_text_shadow(&layer);
+            shadow_style.color = color;
+            draw_text_run(
+                canvas,
+                textures,
+                fonts,
+                text,
+                &shadow_style,
+                max_width,
+                box_height,
+                x + dx,
+                y + dy,
+                opacity,
+                ctx,
+            );
+        }
+    }
     let font_size_px = style.font_size.to_px(
         ctx.root_font_size, ctx.root_font_size, ctx.viewport_width, ctx.viewport_height, max_width,
     );
@@ -796,7 +1298,23 @@ fn draw_text_run(
         text_transform: &style.text_transform,
         white_space: &style.white_space,
     };
-    let lines = font::wrap_text(text, &opts);
+    let mut lines = font::wrap_text(text, &opts);
+
+    // `line-clamp` truncates after N lines; `text-overflow: ellipsis` marks the
+    // cut with an ellipsis (works for `nowrap` lines that overflow).
+    let mut clamped = false;
+    if let Some(clamp) = style.line_clamp {
+        if lines.len() > clamp && clamp > 0 {
+            lines.truncate(clamp);
+            clamped = true;
+        }
+    }
+    if clamped || style.text_overflow.eq_ignore_ascii_case("ellipsis") {
+        if let Some(last) = lines.last_mut() {
+            ellipsize_line(last, &opts, max_width);
+        }
+    }
+
     let line_height = match &style.line_height {
         Length::Px(v) if *v > 0.0 => *v,
         Length::Em(v) if *v > 0.0 => *v * font_size_px,
@@ -828,6 +1346,51 @@ fn draw_text_run(
             box_height, sdl_color,
         );
     }
+}
+
+/// Trim `line` until it plus an ellipsis fits `max_width`.
+fn ellipsize_line(line: &mut String, opts: &font::TextOptions, max_width: f32) {
+    if max_width <= 0.0 || font::measure_line(line, opts) <= max_width {
+        return;
+    }
+    while !line.is_empty() {
+        let candidate = format!("{}…", line);
+        if font::measure_line(&candidate, opts) <= max_width {
+            *line = candidate;
+            return;
+        }
+        line.pop();
+    }
+    line.push('…');
+}
+
+/// Parse one `text-shadow` layer into (dx, dy, color). Blur is ignored.
+fn parse_text_shadow(layer: &str) -> (f32, f32, Color) {
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    let mut color = Color::rgba(0, 0, 0, 0.35);
+    let mut lengths = 0;
+    for token in layer.split_whitespace() {
+        if let Some(c) = Color::parse(token) {
+            color = c;
+            continue;
+        }
+        if let Some(length) = Length::parse(token) {
+            let px = match length {
+                Length::Px(v) => v,
+                Length::Em(v) => v * 16.0,
+                Length::Rem(v) => v * 16.0,
+                _ => 0.0,
+            };
+            match lengths {
+                0 => dx = px,
+                1 => dy = px,
+                _ => {}
+            }
+            lengths += 1;
+        }
+    }
+    (dx, dy, color)
 }
 
 fn draw_text_decoration(

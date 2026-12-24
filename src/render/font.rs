@@ -59,6 +59,8 @@ impl FontFace {
 pub struct FontManager {
     fonts: HashMap<(String, String, String), Option<FontFace>>,
     default_family: String,
+    /// `@font-face` sources registered by the document, keyed by lowercase family.
+    registered: HashMap<String, Vec<u8>>,
 }
 
 impl FontManager {
@@ -66,7 +68,22 @@ impl FontManager {
         Self {
             fonts: HashMap::new(),
             default_family: default_font_family(),
+            registered: HashMap::new(),
         }
+    }
+
+    /// Register an `@font-face` source (raw TTF/OTF bytes).
+    pub fn register_font(&mut self, family: &str, data: Vec<u8>) {
+        let family = family
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_lowercase();
+        if family.is_empty() || data.is_empty() {
+            return;
+        }
+        // Drop cached lookups so the new face is picked up immediately.
+        self.fonts.retain(|(key_family, _, _), _| key_family.to_lowercase() != family);
+        self.registered.insert(family, data);
     }
 
     /// Get a font face for the given family/weight/style.
@@ -76,8 +93,26 @@ impl FontManager {
 
         if !self.fonts.contains_key(&key) {
             let make_face = |font: Font| FontFace::new(font, resolved.clone(), weight, style.to_string());
-            let face = load_system_font(&resolved, weight, style)
+            let requested = key.0.to_lowercase();
+            let web_font = self
+                .registered
+                .get(&requested)
+                .or_else(|| {
+                    let trimmed = family
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_lowercase();
+                    if trimmed != requested {
+                        self.registered.get(&trimmed)
+                    } else {
+                        None
+                    }
+                })
+                .cloned()
+                .and_then(|data| Font::from_bytes(data, FontSettings::default()).ok());
+            let face = web_font
                 .map(make_face)
+                .or_else(|| load_system_font(&resolved, weight, style).map(make_face))
                 // Fall back to the default family, then to any font at all.
                 .or_else(|| {
                     if resolved != self.default_family {

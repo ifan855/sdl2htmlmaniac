@@ -14,6 +14,10 @@ use crate::layout::{resolve, LayoutContext};
 pub(crate) struct ReplacedContent {
     pub intrinsic: Option<(f32, f32)>,
     pub image: Option<Rc<DecodedImage>>,
+    /// Text drawn inside the box (input values, `<select>` labels, alt text).
+    pub text: Option<String>,
+    /// The text is a placeholder rather than real content.
+    pub placeholder: bool,
 }
 
 /// Determine whether `element` is a replaced element and gather its content.
@@ -27,17 +31,73 @@ pub(crate) fn replaced_content(
 
     match tag.as_str() {
         "img" | "input" => {
-            if tag == "input" && html::get_attribute(element, "type").as_deref() != Some("image") {
-                return None;
+            if tag == "input" {
+                let input_type = html::get_attribute(element, "type")
+                    .unwrap_or_else(|| "text".to_string())
+                    .to_lowercase();
+                if input_type != "image" {
+                    // Text-ish inputs render their value, else their placeholder.
+                    let explicit_value = html::get_attribute(element, "value");
+                    let is_placeholder = explicit_value.is_none();
+                    let value = explicit_value
+                        .or_else(|| html::get_attribute(element, "placeholder"))
+                        .unwrap_or_default();
+                    let (w, h) = match input_type.as_str() {
+                        "checkbox" | "radio" => (13.0, 13.0),
+                        "range" => (129.0, 16.0),
+                        "submit" | "button" | "reset" => {
+                            let chars = if value.is_empty() { 6 } else { value.chars().count() };
+                            ((chars as f32 * 8.0).max(48.0), 22.0)
+                        }
+                        "color" => (40.0, 22.0),
+                        _ => (169.0, 22.0),
+                    };
+                    let intrinsic = attr_size(element).unwrap_or((w, h));
+                    return Some(ReplacedContent {
+                        intrinsic: Some(intrinsic),
+                        image: None,
+                        text: if value.is_empty() { None } else { Some(value) },
+                        placeholder: is_placeholder,
+                    });
+                }
             }
-            let src = html::get_attribute(element, "src")?;
-            let intrinsic = attr_size(element)
-                .or_else(|| assets.intrinsic_size(&src).map(|(w, h)| (w as f32, h as f32)))
-                .or_else(|| assets.image(&src).map(|img| (img.width as f32, img.height as f32)));
-            let image = assets.image(&src);
+            let src = html::get_attribute(element, "src");
+            // `srcset` fallback: choose a candidate suited to the viewport.
+            let srcset_src = if src.is_none() {
+                srcset_url(element, ctx)
+            } else {
+                None
+            };
+            let chosen = src.clone().or_else(|| srcset_src.clone());
+            let mut image = chosen.as_ref().and_then(|url| assets.image(url));
+            if image.is_none() {
+                if let Some(url) = srcset_src.as_ref() {
+                    image = assets.image(url);
+                }
+            }
+            let mut intrinsic = attr_size(element);
+            if intrinsic.is_none() {
+                if let Some(url) = chosen.as_ref() {
+                    if let Some((w, h)) = assets.intrinsic_size(url) {
+                        intrinsic = Some((w as f32, h as f32));
+                    }
+                }
+            }
+            if intrinsic.is_none() {
+                if let Some(img) = image.as_ref() {
+                    intrinsic = Some((img.width as f32, img.height as f32));
+                }
+            }
+            let text = if image.is_none() {
+                html::get_attribute(element, "alt")
+            } else {
+                None
+            };
             Some(ReplacedContent {
                 intrinsic,
                 image,
+                text,
+                placeholder: false,
             })
         }
         "svg" => {
@@ -50,6 +110,8 @@ pub(crate) fn replaced_content(
             Some(ReplacedContent {
                 intrinsic,
                 image,
+                text: None,
+                placeholder: false,
             })
         }
         "video" => {
@@ -80,7 +142,9 @@ pub(crate) fn replaced_content(
             Some(ReplacedContent {
                 intrinsic: Some(intrinsic),
                 image,
-                })
+                text: None,
+                placeholder: false,
+            })
         }
         "canvas" | "iframe" | "embed" | "object" => {
             let intrinsic = attr_size(element).unwrap_or((300.0, 150.0));
@@ -93,6 +157,32 @@ pub(crate) fn replaced_content(
             Some(ReplacedContent {
                 intrinsic: Some(intrinsic),
                 image,
+                text: None,
+                placeholder: false,
+            })
+        }
+        // <select> shows its selected (or first) option as text.
+        "select" => {
+            let label = html::children(element)
+                .into_iter()
+                .filter(|c| html::tag_name(c).as_deref() == Some("option"))
+                .find(|c| html::get_attribute(c, "selected").is_some())
+                .or_else(|| {
+                    html::children(element)
+                        .into_iter()
+                        .find(|c| html::tag_name(c).as_deref() == Some("option"))
+                })
+                .map(|c| html::text_content(&c).trim().to_string())
+                .unwrap_or_default();
+            let intrinsic = attr_size(element).unwrap_or_else(|| {
+                let width = (label.chars().count() as f32 * 8.0).max(60.0) + 28.0;
+                (width, 22.0)
+            });
+            Some(ReplacedContent {
+                intrinsic: Some(intrinsic),
+                image: None,
+                text: if label.is_empty() { None } else { Some(label) },
+                placeholder: false,
             })
         }
         _ => {
@@ -100,6 +190,47 @@ pub(crate) fn replaced_content(
             None
         }
     }
+}
+
+/// Pick the best `srcset` candidate for the current viewport width.
+fn srcset_url(element: &Handle, ctx: &LayoutContext) -> Option<String> {
+    let srcset = html::get_attribute(element, "srcset")?;
+    let viewport = ctx.viewport_width.max(1.0);
+    let mut best: Option<(f32, String)> = None;
+    for candidate in srcset.split(',') {
+        let candidate = candidate.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        let mut parts = candidate.split_whitespace();
+        let url = match parts.next() {
+            Some(url) => url.to_string(),
+            None => continue,
+        };
+        let descriptor = parts.next().unwrap_or("");
+        let weight = if let Some(w) = descriptor.strip_suffix('w') {
+            w.parse::<f32>().unwrap_or(0.0)
+        } else if let Some(x) = descriptor.strip_suffix('x') {
+            x.parse::<f32>().unwrap_or(1.0) * viewport
+        } else {
+            viewport
+        };
+        // Prefer the smallest candidate that still covers the viewport.
+        let better = match &best {
+            None => true,
+            Some((best_weight, _)) => {
+                if weight >= viewport {
+                    *best_weight < viewport || weight < *best_weight
+                } else {
+                    *best_weight < viewport && weight > *best_weight
+                }
+            }
+        };
+        if better {
+            best = Some((weight, url));
+        }
+    }
+    best.map(|(_, url)| url)
 }
 
 /// HTML presentational `width`/`height` attributes.
