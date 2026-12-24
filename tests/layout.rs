@@ -40,9 +40,10 @@ fn block_layout_stacks_children() {
     );
     let a = find(&root, "a");
     let b = find(&root, "b");
-    assert_eq!(a.rect.origin.y, 0.0);
-    assert!((b.rect.origin.y - 50.0).abs() < 1e-4, "b starts below a");
-    assert!((a.rect.width() - 800.0).abs() < 1e-4, "auto width fills viewport");
+    // The UA stylesheet gives <body> the browser-default 8px margin.
+    assert_eq!(a.rect.origin.y, 8.0);
+    assert!((b.rect.origin.y - 58.0).abs() < 1e-4, "b starts below a");
+    assert!((a.rect.width() - 784.0).abs() < 1e-4, "auto width fills viewport minus body margins");
 }
 
 #[test]
@@ -52,9 +53,12 @@ fn block_margins_and_padding() {
         "",
     );
     let a = find(&root, "a");
-    assert!((a.rect.origin.x - 10.0).abs() < 1e-4);
-    assert!((a.rect.origin.y - 10.0).abs() < 1e-4);
-    assert!((a.rect.width() - 780.0).abs() < 1e-4, "width = viewport - 2*margin");
+    // body's default 8px margin shifts the 10px element margin to 18px.
+    assert!((a.rect.origin.x - 18.0).abs() < 1e-4);
+    // Vertically the child's 10px margin-top collapses through body's 8px:
+    // the collapsed margin is the max (10px), like every browser.
+    assert!((a.rect.origin.y - 10.0).abs() < 1e-4, "got {}", a.rect.origin.y);
+    assert!((a.rect.width() - 764.0).abs() < 1e-4, "width = viewport - 2*body margin - 2*margin");
     // Content-box: 40px of content height plus 2*5px padding.
     assert!((a.rect.height() - 50.0).abs() < 1e-4, "got {}", a.rect.height());
 }
@@ -79,10 +83,11 @@ fn flex_row_grows_items() {
     );
     let x = find(&root, "x");
     let y = find(&root, "y");
-    // 800px split 1:3 = 200 / 600
-    assert!((x.rect.width() - 200.0).abs() < 1.0, "x width {}", x.rect.width());
-    assert!((y.rect.width() - 600.0).abs() < 1.0, "y width {}", y.rect.width());
-    assert!((y.rect.origin.x - 200.0).abs() < 1.0);
+    // 784px of content (viewport minus body's default 8px margins) split 1:3
+    let content = 784.0;
+    assert!((x.rect.width() - content / 4.0).abs() < 1.0, "x width {}", x.rect.width());
+    assert!((y.rect.width() - content * 3.0 / 4.0).abs() < 1.0, "y width {}", y.rect.width());
+    assert!((y.rect.origin.x - (8.0 + content / 4.0)).abs() < 1.0);
     // Same row.
     assert!((x.rect.origin.y - y.rect.origin.y).abs() < 1e-4);
 }

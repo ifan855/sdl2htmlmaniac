@@ -2127,7 +2127,7 @@ fn draw_text_run_blur(
         };
         // Rasterise + upload only on a miss; repeat frames are a single blit.
         if text_cache.get(&key).is_none() {
-            if let Some(face) = fonts.get(&style.font_family, style.font_weight, &style.font_style) {
+            if let Some(face) = fonts.get_list(&style.font_family, style.font_weight, &style.font_style) {
                 if let Some(mut surface) = font::render_text_surface(
                     face, line, font_size_px, ink_color, letter_spacing, word_spacing,
                 ) {

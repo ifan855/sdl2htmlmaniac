@@ -128,6 +128,34 @@ impl FontManager {
         self.fonts.get_mut(&key)?.as_mut()
     }
 
+    /// Get a font face honouring the full CSS `font-family` list.
+    ///
+    /// A stylesheet value like `"Liberation Sans", Arial, sans-serif` is a
+    /// comma-separated *list* of candidates: the engine must walk it in order
+    /// and use the first family that resolves to an installed face (with the
+    /// generic families acting as catch-alls). Using the raw list as one
+    /// family name made every page with a real font stack fall back to the
+    /// default font.
+    pub fn get_list(
+        &mut self,
+        family_value: &str,
+        weight: FontWeight,
+        style: &str,
+    ) -> Option<&mut FontFace> {
+        // Fast path: the single-family form is the overwhelmingly common case.
+        if !family_value.contains(',') {
+            return self.get(family_value, weight, style);
+        }
+        for family in split_family_list(family_value) {
+            if self.get(&family, weight, style).is_some() {
+                // `get` caches per family, so re-fetching for the borrow is a
+                // hash lookup.
+                return self.get(&family, weight, style);
+            }
+        }
+        self.get(family_value, weight, style)
+    }
+
     /// Get the default font.
     pub fn get_default(&mut self) -> Option<&mut FontFace> {
         let family = self.default_family.clone();
@@ -146,13 +174,146 @@ impl Default for FontManager {
 fn resolve_family<'a>(family: &'a str, default_family: &'a str) -> String {
     let trimmed = family.trim_matches(|c| c == '"' || c == '\'');
     match trimmed.to_lowercase().as_str() {
-        "" | "sans-serif" | "default" => default_family.to_string(),
+        "" | "sans-serif" | "default" | "system-ui" | "ui-sans-serif" => default_family.to_string(),
         "serif" => "DejaVu Serif".to_string(),
         "monospace" => "DejaVu Sans Mono".to_string(),
         "cursive" => "Comic Sans MS".to_string(),
         "fantasy" => "DejaVu Sans".to_string(),
         other => other.to_string(),
     }
+}
+
+/// True when the CSS family is one of the generic keywords that any
+/// fontconfig result may satisfy (fontconfig itself picks the configured
+/// default for them).
+fn is_generic_family(family: &str) -> bool {
+    matches!(
+        family.trim_matches(|c| c == '"' || c == '\'').to_lowercase().as_str(),
+        "" | "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+            | "ui-sans-serif" | "ui-serif" | "ui-monospace" | "ui-rounded" | "math"
+            | "-apple-system" | "default"
+    )
+}
+
+/// Metric-compatible families fontconfig substitutes automatically; a
+/// fc-match hit for these counts even when the matched family name differs
+/// (Arial → Liberation Sans is the classic Linux case, and every browser does
+/// the same substitution through fontconfig).
+fn is_known_alias_family(family: &str) -> bool {
+    matches!(
+        family.trim_matches(|c| c == '"' || c == '\'').to_lowercase().as_str(),
+        "arial" | "helvetica" | "times" | "times new roman" | "courier" | "courier new"
+            | "verdana" | "georgia" | "trebuchet ms" | "tahoma" | "arial narrow"
+            | "palatino" | "palatino linotype" | "book antiqua" | "garamond" | "ms pgothic"
+            | "segoe ui" | "calibri" | "cambria" | "consolas" | "candara" | "corbel"
+            | "constantia"
+    )
+}
+
+/// Split a CSS `font-family` list into individual family names, removing
+/// quotes and trimming whitespace: `"Liberation Sans", Arial, sans-serif`
+/// becomes three entries.
+pub fn split_family_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|part| {
+            part.trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Map a CSS numeric weight to fontconfig's weight scale.
+fn fc_weight(css_weight: i32) -> i32 {
+    match css_weight {
+        100 => 0,   // Thin
+        200 => 40,  // ExtraLight
+        300 => 50,  // Light
+        400 => 80,  // Regular
+        500 => 100, // Medium
+        600 => 180, // DemiBold
+        700 => 200, // Bold
+        800 => 205, // ExtraBold
+        _ => 210,   // Black (900)
+    }
+}
+
+/// Ask fontconfig for the file backing a family/weight/style combination.
+/// Returns the file plus the family name fontconfig actually matched, so
+/// callers can tell a real hit from the fallback-to-default behaviour
+/// (fc-match always answers with *something*).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn fc_match_file(family: &str, weight_num: i32, is_italic: bool) -> Option<(PathBuf, String)> {
+    use std::process::Command;
+    use std::sync::{Mutex, OnceLock};
+
+    type FcKey = (String, i32, bool);
+    static CACHE: OnceLock<Mutex<HashMap<FcKey, Option<(PathBuf, String)>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key: FcKey = (
+        family.trim_matches(|c| c == '"' || c == '\'').to_lowercase(),
+        weight_num,
+        is_italic,
+    );
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+    }
+
+    let pattern = format!(
+        "{}:weight={}:slant={}",
+        key.0,
+        fc_weight(weight_num),
+        if is_italic { 100 } else { 0 }
+    );
+    let output = Command::new("fc-match")
+        .arg("--format")
+        .arg("%{file}\n%{family}")
+        .arg(&pattern)
+        .output();
+    let result = output.ok().and_then(|out| {
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        let file = lines.next()?.trim().to_string();
+        let matched_family = lines.next().unwrap_or("").trim().to_string();
+        if file.is_empty() {
+            return None;
+        }
+        Some((PathBuf::from(file), matched_family))
+    });
+
+    // Reject fontconfig's fallback-to-default when the requested family is a
+    // concrete name that is simply not installed: the font-family list must
+    // then continue with its next candidate. Generics and the known
+    // metric-alias families accept whatever fontconfig picked.
+    let accepted = result.as_ref().map_or(false, |(path, matched)| {
+        if !path.exists() {
+            return false;
+        }
+        if is_generic_family(&key.0) || is_known_alias_family(&key.0) {
+            return true;
+        }
+        let requested_norm = key.0.replace(' ', "").to_lowercase();
+        let matched_norm = matched.replace(' ', "").to_lowercase();
+        requested_norm == matched_norm
+    });
+    let value = if accepted { result } else { None };
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, value.clone());
+    }
+    value
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn fc_file_for(family: &str, weight_num: i32, is_italic: bool) -> Option<PathBuf> {
+    fc_match_file(family, weight_num, is_italic).map(|(path, _)| path)
 }
 
 fn weight_key(weight: FontWeight) -> String {
@@ -386,6 +547,16 @@ fn find_macos_font(family: &str, is_bold: bool, is_italic: bool) -> Option<PathB
 /// Find a font on Linux.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn find_linux_font(family: &str, is_bold: bool, is_italic: bool) -> Option<PathBuf> {
+    let weight_num = if is_bold { 700 } else { 400 };
+
+    // Primary: fontconfig, the same way every Linux browser resolves fonts.
+    // It handles family lists, metric aliases (Arial → Liberation Sans) and
+    // per-weight face selection without any filename guessing.
+    if let Some(path) = fc_file_for(family, weight_num, is_italic) {
+        return Some(path);
+    }
+
+    // Fallback (no fc-match on the system): walk the font directories.
     let style_str = match (is_bold, is_italic) {
         (true, true) => "bolditalic",
         (true, false) => "bold",
@@ -395,6 +566,31 @@ fn find_linux_font(family: &str, is_bold: bool, is_italic: bool) -> Option<PathB
 
     let family_lower = family.to_lowercase().replace(' ', "");
 
+    // Score a candidate file so an exact family hit always beats a substring
+    // match: the old "first file whose name contains the family" walk picked
+    // DejaVuSansMono.ttf (directory order!) for "DejaVu Sans", rendering every
+    // page in a monospace font.
+    let score = |name_no_ext: &str| -> Option<u32> {
+        let lower = name_no_ext.to_lowercase();
+        if lower == family_lower {
+            return Some(0);
+        }
+        if lower.starts_with(&family_lower)
+            && lower
+                [family_lower.len()..]
+                .chars()
+                .next()
+                .map_or(true, |c| c == '-' || c == '_')
+        {
+            return Some(1);
+        }
+        if lower.contains(&family_lower) {
+            return Some(2);
+        }
+        None
+    };
+
+    let mut best: Option<(u32, PathBuf)> = None;
     for dir in font_directories() {
         if !dir.exists() {
             continue;
@@ -412,20 +608,36 @@ fn find_linux_font(family: &str, is_bold: bool, is_italic: bool) -> Option<PathB
                     .trim_end_matches(".ttf")
                     .trim_end_matches(".otf")
                     .trim_end_matches(".ttc");
-                if name.contains(&family_lower) || family_lower.contains(name_no_ext) {
-                    let matches_style = name.contains(style_str)
-                        || (style_str == "regular"
-                            && !name.contains("bold")
-                            && !name.contains("italic"));
-                    if matches_style {
-                        return Some(path);
-                    }
+                let Some(mut rank) = score(name_no_ext) else {
+                    continue;
+                };
+                // Style correctness outranks everything else within a rank.
+                let style_ok = name.contains(style_str)
+                    || (style_str == "regular"
+                        && !name.contains("bold")
+                        && !name.contains("italic")
+                        && !name.contains("oblique"));
+                if !style_ok {
+                    // A face of the right family in the wrong style is still
+                    // better than a different family (synthesised bold/italic
+                    // is not supported, but coverage beats absence).
+                    rank += 10;
+                }
+                // Prefer proportional faces unless the family asks for mono.
+                if !family_lower.contains("mono") && name.contains("mono") {
+                    rank += 5;
+                }
+                if best.as_ref().map_or(true, |(b, _)| rank < *b) {
+                    best = Some((rank, path.clone()));
                 }
             }
         }
     }
+    if let Some((_, path)) = best {
+        return Some(path);
+    }
 
-    // Fallback: DejaVu Sans (almost always present on Linux)
+    // Last resort: DejaVu Sans (almost always present on Linux).
     let fallbacks = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -524,7 +736,7 @@ pub fn measure_line(line: &str, opts: &TextOptions) -> f32 {
             Ok(m) => m,
             Err(_) => return 0.0,
         };
-        let Some(face) = manager.get(opts.family, opts.weight, opts.style) else {
+        let Some(face) = manager.get_list(opts.family, opts.weight, opts.style) else {
             return 0.0;
         };
         let text = apply_text_transform(line, opts.text_transform);
@@ -666,7 +878,7 @@ pub fn normal_line_height(
         }
     }
     let value = match global_manager().lock() {
-        Ok(mut manager) => match manager.get(family, weight, style) {
+        Ok(mut manager) => match manager.get_list(family, weight, style) {
             Some(face) => face
                 .font
                 .horizontal_line_metrics(px_size)

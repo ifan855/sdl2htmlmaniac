@@ -255,6 +255,254 @@ fn collapse_margins(a: f32, b: f32) -> f32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Margin collapsing through a box's edges (CSS 2.1 §8.3.1)
+//
+// A block box with no top border and no top padding collapses its top margin
+// with its first in-flow block child's top margin: the child's margin escapes
+// the parent and the child sits at the parent's content top edge. The same
+// applies at the bottom edge when the parent's height is auto. Without this,
+// a `<div>` wrapper around a `<p>` renders its background taller than in a
+// real browser (the paragraph margin stays *inside* the wrapper).
+// ---------------------------------------------------------------------------
+
+/// Whether a box's margins can collapse with those of its in-flow children at
+/// all: only in-flow, non-floated, non-absolutely-positioned block boxes that
+/// do not establish a new formatting context.
+fn participates_in_parent_child_collapse(style: &ComputedStyle) -> bool {
+    use crate::css::{Display, Overflow, Position};
+    if !matches!(style.display, Display::Block | Display::ListItem) {
+        return false;
+    }
+    if !matches!(style.position, Position::Static | Position::Relative) {
+        return false;
+    }
+    if !style.float.trim().is_empty() && !style.float.trim().eq_ignore_ascii_case("none") {
+        return false;
+    }
+    style.overflow == Overflow::Visible
+}
+
+/// Whether the top margin can collapse through with the first in-flow child
+/// (no top border, no top padding).
+pub(crate) fn can_collapse_through_top(style: &ComputedStyle, ctx: &LayoutContext, available_w: f32) -> bool {
+    if !participates_in_parent_child_collapse(style) {
+        return false;
+    }
+    let font_px = font_px_for_style(style, ctx, available_w);
+    resolve(style.padding.top.clone(), font_px, ctx, available_w) <= 0.0
+        && resolve(style.border_width.top.clone(), font_px, ctx, available_w) <= 0.0
+}
+
+/// Whether the bottom margin can collapse through with the last in-flow child
+/// (auto height, no bottom border, no bottom padding).
+pub(crate) fn can_collapse_through_bottom(style: &ComputedStyle, ctx: &LayoutContext, available_w: f32) -> bool {
+    if !participates_in_parent_child_collapse(style) {
+        return false;
+    }
+    if !matches!(style.height, Length::Auto | Length::None) {
+        return false;
+    }
+    let font_px = font_px_for_style(style, ctx, available_w);
+    resolve(style.padding.bottom.clone(), font_px, ctx, available_w) <= 0.0
+        && resolve(style.border_width.bottom.clone(), font_px, ctx, available_w) <= 0.0
+}
+
+fn font_px_for_style(style: &ComputedStyle, ctx: &LayoutContext, available_w: f32) -> f32 {
+    style.font_size.to_px(
+        ctx.root_font_size,
+        ctx.root_font_size,
+        ctx.viewport_width,
+        ctx.viewport_height,
+        available_w.max(1.0),
+    )
+}
+
+/// Non-whitespace direct text of `element` (text blocks margin collapsing).
+fn has_direct_text(element: &Handle) -> bool {
+    html::children(element).iter().any(|child| {
+        if !matches!(&child.data, html::NodeData::Text { .. }) {
+            return false;
+        }
+        html::text_content(child)
+            .trim()
+            .chars()
+            .any(|c| !c.is_whitespace())
+    })
+}
+
+/// The first in-flow content of `element`: the first element child unless
+/// non-whitespace text precedes it (text is inline content and blocks the
+/// collapse-through).
+fn first_in_flow_block_child(element: &Handle) -> Option<Handle> {
+    for child in html::children(element) {
+        match &child.data {
+            html::NodeData::Text { .. } => {
+                if html::text_content(&child)
+                    .trim()
+                    .chars()
+                    .any(|c| !c.is_whitespace())
+                {
+                    return None;
+                }
+            }
+            _ => {
+                if !html::is_element(&child) {
+                    continue;
+                }
+                if html::tag_name(&child).as_deref() == Some("br") {
+                    return None;
+                }
+                return Some(child);
+            }
+        }
+    }
+    None
+}
+
+/// The last element child of `element` (candidates for bottom-edge collapse).
+fn last_element_child(element: &Handle) -> Option<Handle> {
+    html::children(element)
+        .into_iter()
+        .filter(|c| html::is_element(c))
+        .next_back()
+}
+
+/// Margin that escapes `element`'s top edge: its own top margin is combined
+/// with (and its first in-flow block child may add to) the collapse chain.
+/// Returns the effective collapsed top margin **including** `margin_top_own`.
+pub(crate) fn first_top_margin_escape(
+    element: &Handle,
+    margin_top_own: f32,
+    style: &ComputedStyle,
+    ctx: &LayoutContext,
+    stylesheets: &[StyleSheet],
+    available_width: f32,
+    depth: usize,
+) -> f32 {
+    if depth > 8
+        || !can_collapse_through_top(style, ctx, available_width)
+        || has_direct_text(element)
+    {
+        return margin_top_own;
+    }
+    let Some(first) = first_in_flow_block_child(element) else {
+        return margin_top_own;
+    };
+    let siblings: Vec<Handle> = html::children(element)
+        .into_iter()
+        .filter(|h| html::is_element(h))
+        .collect();
+    let index = siblings
+        .iter()
+        .position(|h| std::rc::Rc::ptr_eq(h, &first))
+        .unwrap_or(0);
+    let (child_style, _) = crate::css::compute_style(
+        &first,
+        stylesheets,
+        Some(style),
+        &CssVariables::new(),
+        index,
+        &siblings,
+        ctx.root_font_size,
+        &ctx.style_overrides,
+    );
+    use crate::css::{Display, Position};
+    if !matches!(child_style.display, Display::Block | Display::ListItem)
+        || !matches!(child_style.position, Position::Static | Position::Relative)
+    {
+        return margin_top_own;
+    }
+    let child_font_px = font_px_for_style(&child_style, ctx, available_width);
+    let child_margin_top = resolve(
+        child_style.margin.top.clone(),
+        child_font_px,
+        ctx,
+        available_width,
+    );
+    first_top_margin_escape(
+        &first,
+        margin_top_own.max(child_margin_top),
+        &child_style,
+        ctx,
+        stylesheets,
+        available_width,
+        depth + 1,
+    )
+}
+
+/// Margin that escapes `element`'s bottom edge: the effective collapsed bottom
+/// margin including `margin_bottom_own`.
+pub(crate) fn last_bottom_margin_escape(
+    element: &Handle,
+    margin_bottom_own: f32,
+    style: &ComputedStyle,
+    ctx: &LayoutContext,
+    stylesheets: &[StyleSheet],
+    available_width: f32,
+    depth: usize,
+) -> f32 {
+    if depth > 8
+        || !can_collapse_through_bottom(style, ctx, available_width)
+        || has_direct_text(element)
+    {
+        return margin_bottom_own;
+    }
+    let Some(last) = last_element_child(element) else {
+        return margin_bottom_own;
+    };
+    let siblings: Vec<Handle> = html::children(element)
+        .into_iter()
+        .filter(|h| html::is_element(h))
+        .collect();
+    let index = siblings
+        .iter()
+        .position(|h| std::rc::Rc::ptr_eq(h, &last))
+        .unwrap_or(0);
+    let (child_style, _) = crate::css::compute_style(
+        &last,
+        stylesheets,
+        Some(style),
+        &CssVariables::new(),
+        index,
+        &siblings,
+        ctx.root_font_size,
+        &ctx.style_overrides,
+    );
+    use crate::css::{Display, Position};
+    if !matches!(child_style.display, Display::Block | Display::ListItem)
+        || !matches!(child_style.position, Position::Static | Position::Relative)
+    {
+        return margin_bottom_own;
+    }
+    let child_font_px = font_px_for_style(&child_style, ctx, available_width);
+    let child_margin_bottom = resolve(
+        child_style.margin.bottom.clone(),
+        child_font_px,
+        ctx,
+        available_width,
+    );
+    last_bottom_margin_escape(
+        &last,
+        margin_bottom_own.max(child_margin_bottom),
+        &child_style,
+        ctx,
+        stylesheets,
+        available_width,
+        depth + 1,
+    )
+}
+
+/// True when the element has no in-flow content at all (no element children,
+/// no direct text): such a box self-collapses its top and bottom margins.
+pub(crate) fn is_contentless(element: &Handle) -> bool {
+    let children = html::children(element);
+    if children.iter().any(|c| html::is_element(c)) {
+        return false;
+    }
+    !has_direct_text(element)
+}
+
 /// Effective line height for a style, in pixels.
 ///
 /// `line-height: normal` (stored as `0`) uses the face's own ascent, descent and
@@ -577,6 +825,18 @@ pub fn layout_document(
     let margin_r = resolve(style.margin.right.clone(), root_font_px, ctx, ctx.viewport_width);
     let margin_t = resolve(style.margin.top.clone(), root_font_px, ctx, ctx.viewport_width);
     let margin_b = resolve(style.margin.bottom.clone(), root_font_px, ctx, ctx.viewport_width);
+    // The first in-flow block child of the root collapses through the root's
+    // top margin (e.g. body { margin: 8px } with an <h1> child): the visible
+    // gap is the max of the collapse chain, not margin + inner offset.
+    let margin_t = first_top_margin_escape(
+        &root,
+        margin_t,
+        &style,
+        ctx,
+        stylesheets,
+        ctx.viewport_width,
+        0,
+    );
     let root_width = (ctx.viewport_width - margin_l - margin_r).max(0.0);
     let root_height = (ctx.viewport_height - margin_t - margin_b).max(0.0);
 
@@ -642,6 +902,51 @@ pub fn find_box_by_element<'a>(
         }
     }
     None
+}
+
+/// Find the layout box for an element by its Rc pointer identity — the same
+/// key the animation/hover override maps use.
+pub fn find_box_by_ptr<'a>(root: &'a LayoutBox, ptr: usize) -> Option<&'a LayoutBox> {
+    if std::rc::Rc::as_ptr(&root.element) as usize == ptr {
+        return Some(root);
+    }
+    for child in &root.children {
+        if let Some(found) = find_box_by_ptr(child, ptr) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Hot-apply paint-only override declarations onto an existing layout tree
+/// without re-running layout. Used for `opacity` / `transform` / colour /
+/// filter / shadow animations and pseudo-class paint changes: the geometry is
+/// untouched, so every cached texture stays valid and the next frame costs
+/// only the paint work the change actually implies.
+pub fn apply_paint_overrides_to_tree(
+    root: &mut LayoutBox,
+    overrides: &std::collections::HashMap<usize, Vec<(String, String)>>,
+    root_font_size: f32,
+    parent_font_px: f32,
+) {
+    let ptr = std::rc::Rc::as_ptr(&root.element) as usize;
+    if let Some(props) = overrides.get(&ptr) {
+        crate::css::apply_override_list_to_style(
+            &mut root.style,
+            props,
+            &root.variables,
+            parent_font_px,
+            root_font_size,
+        );
+    }
+    // Children resolve `em` against this box's font size.
+    let font_px = root
+        .style
+        .font_size
+        .to_px(root_font_size, root_font_size, 0.0, 0.0, 0.0);
+    for child in &mut root.children {
+        apply_paint_overrides_to_tree(child, overrides, root_font_size, font_px);
+    }
 }
 
 /// Layout the children of an element within a given content rect.

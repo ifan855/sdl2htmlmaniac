@@ -664,11 +664,49 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                             flow.y = offset;
                         }
                     }
-                    let collapsed_top = if flow.prev_collapsed {
-                        super::collapse_margins(flow.prev_margin_bottom, margin_t)
+
+                    // Collapse-through: our first in-flow block child's top
+                    // margin merges with ours (CSS 2.1 §8.3.1), so the margin
+                    // we pay above the box is the max of the whole chain. The
+                    // child itself then sits at our content top edge.
+                    let margin_t_eff = super::first_top_margin_escape(
+                        node,
+                        margin_t,
+                        &style,
+                        flow.ctx,
+                        flow.stylesheets,
+                        flow.content_rect.width(),
+                        0,
+                    );
+
+                    // At the very top edge of a collapse-through parent the
+                    // child's margin has already escaped us: no inner offset.
+                    let parent_collapsible = super::can_collapse_through_top(
+                        flow.parent_style,
+                        flow.ctx,
+                        flow.content_rect.width(),
+                    );
+                    let at_top_edge = parent_collapsible
+                        && !flow.prev_collapsed
+                        && (flow.y - flow.content_rect.origin.y).abs() < 0.5
+                        && flow.boxes.is_empty();
+
+                    let mut collapsed_top = if flow.prev_collapsed {
+                        super::collapse_margins(flow.prev_margin_bottom, margin_t_eff)
+                    } else if at_top_edge {
+                        0.0
                     } else {
-                        margin_t
+                        margin_t_eff
                     };
+                    // An empty block (no children, no text) self-collapses:
+                    // instead of paying top margin + zero height + pending
+                    // bottom margin, the box contributes max(top, bottom).
+                    let self_collapses = super::is_contentless(node)
+                        && super::can_collapse_through_top(&style, flow.ctx, flow.content_rect.width())
+                        && super::can_collapse_through_bottom(&style, flow.ctx, flow.content_rect.width());
+                    if self_collapses {
+                        collapsed_top = 0.0;
+                    }
                     let (float_left, float_right) = flow.float_insets_at(flow.y + collapsed_top);
                     let width = match &style.width {
                         crate::css::Length::Auto => (flow.content_rect.width()
@@ -687,13 +725,29 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                         PixelSize::new(width, 0.0),
                     );
                     let mut b = super::layout_element_box(
-                        node, style, vars, rect, flow.ctx, flow.stylesheets,
+                        node, style.clone(), vars, rect, flow.ctx, flow.stylesheets,
                         flow.abspos_containing, index, true, None,
                     );
                     apply_auto_margins(&mut b, flow, margin_l, margin_r);
                     flow.y = b.rect.max_y();
                     flow.boxes.push(b);
-                    flow.prev_margin_bottom = margin_b;
+                    // The bottom margin pending for the next sibling is ours
+                    // combined with the last child's, when it collapses
+                    // through our bottom edge.
+                    let bottom_pending = if self_collapses {
+                        margin_t_eff.max(margin_b)
+                    } else {
+                        super::last_bottom_margin_escape(
+                            node,
+                            margin_b,
+                            &style,
+                            flow.ctx,
+                            flow.stylesheets,
+                            flow.content_rect.width(),
+                            0,
+                        )
+                    };
+                    flow.prev_margin_bottom = bottom_pending;
                     flow.prev_collapsed = true;
                     continue;
                 }

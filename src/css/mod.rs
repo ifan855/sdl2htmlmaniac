@@ -792,19 +792,76 @@ pub fn compute_style(
     // Apply per-element overrides (animations, transitions) — highest priority.
     let element_key = Rc::as_ptr(element) as usize;
     if let Some(props) = overrides.get(&element_key) {
-        for (property, value) in props {
-            let decl = Declaration {
-                property: property.to_lowercase(),
-                value: parser::parse_declaration_value(value),
-                important: false,
-            };
-            if !decl.property.starts_with("--") {
-                apply_declaration(&mut style, &decl, &variables, parent_font_px, root_font_size);
-            }
-        }
+        apply_override_list_to_style(&mut style, props, &variables, parent_font_px, root_font_size);
     }
 
     (style, variables)
+}
+
+/// Apply per-element override declarations (animations, transitions, `:hover`
+/// pseudo state) onto an already-computed [`ComputedStyle`].
+///
+/// This is the paint-only fast path: instead of re-running the whole
+/// `compute_style` cascade, animated values are hot-swapped into the existing
+/// layout tree. Same semantics as the override block inside
+/// [`compute_style`], which now delegates here.
+pub fn apply_override_list_to_style(
+    style: &mut ComputedStyle,
+    props: &[(String, String)],
+    variables: &CssVariables,
+    parent_font_px: f32,
+    root_font_size: f32,
+) {
+    for (property, value) in props {
+        let decl = Declaration {
+            property: property.to_lowercase(),
+            value: parser::parse_declaration_value(value),
+            important: false,
+        };
+        if !decl.property.starts_with("--") {
+            apply_declaration(style, &decl, variables, parent_font_px, root_font_size);
+        }
+    }
+}
+
+/// Properties whose change can alter layout geometry (anything not in this
+/// list only repaints). Used by the animation tick to decide between a full
+/// relayout and the cheap paint-only path: browsers do exactly this split,
+/// which is why a 60 fps `opacity`/`transform` animation never relayouts a
+/// real page.
+pub fn is_geometry_property(prop: &str) -> bool {
+    let p = prop.to_lowercase();
+    const GEOMETRY: &[&str] = &[
+        "display", "position", "top", "right", "bottom", "left", "inset",
+        "width", "height", "min-width", "max-width", "min-height", "max-height",
+        "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+        "margin-block", "margin-inline", "padding", "padding-top", "padding-right",
+        "padding-bottom", "padding-left", "padding-block", "padding-inline",
+        "border", "border-top", "border-right", "border-bottom", "border-left",
+        "border-width", "border-top-width", "border-right-width",
+        "border-bottom-width", "border-left-width", "border-top-style",
+        "border-right-style", "border-bottom-style", "border-left-style",
+        "font-size", "font-family", "font-weight", "font-style", "font",
+        "line-height", "letter-spacing", "word-spacing", "text-indent",
+        "white-space", "text-align", "word-break", "overflow-wrap", "hyphens",
+        "flex", "flex-grow", "flex-shrink", "flex-basis", "flex-direction",
+        "flex-wrap", "flex-flow", "justify-content", "align-items", "align-self",
+        "align-content", "order", "gap", "row-gap", "column-gap",
+        "grid-template-columns", "grid-template-rows", "grid-template-areas",
+        "grid-auto-columns", "grid-auto-rows", "grid-auto-flow", "grid-area",
+        "grid-column", "grid-row", "place-items", "place-content",
+        "columns", "column-count", "column-width", "column-fill", "column-span",
+        "box-sizing", "overflow", "overflow-x", "overflow-y", "float", "clear",
+        "content", "writing-mode", "direction", "transform-box", "zoom",
+        "object-fit", "aspect-ratio", "visibility",
+    ];
+    GEOMETRY.contains(&p.as_str())
+}
+
+/// The paint-only properties the animation tick may hot-swap into the layout
+/// tree without a relayout. `true` means "repaint only".
+pub fn is_paint_only_property(prop: &str) -> bool {
+    !is_geometry_property(prop)
 }
 
 /// Compute the style of a `::before` / `::after` pseudo-element.
@@ -3574,7 +3631,10 @@ mod tests {
 /// without an external stylesheet.
 pub fn ua_stylesheet() -> &'static str {
     r#"
-    html, body { display: block; margin: 0; }
+    html { display: block; }
+    /* Browsers give <body> a default 8px margin; pages without a stylesheet
+       otherwise butt their content against the window edge. */
+    body { display: block; margin: 8px; }
     address, article, aside, blockquote, dd, details, dialog, div, dl, dt,
     fieldset, figcaption, figure, footer, form, header, hgroup, main, nav,
     pre, section, summary { display: block; }
@@ -3640,6 +3700,8 @@ pub fn ua_stylesheet() -> &'static str {
     bdo[dir] { unicode-bidi: bidi-override; }
     html, body { color: #000000; }
     body { display: block; background-color: #ffffff; }
+    /* The paragraph default is 1em; Firefox also zeroes the indented lists'
+       outer margins on nested lists via UA rules. Keep the simple form. */
     /* <details> shows only its summary until opened. */
     details:not([open]) > :not(summary) { display: none; }
     dialog:not([open]) { display: none; }

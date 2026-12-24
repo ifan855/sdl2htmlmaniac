@@ -1,3 +1,4 @@
 [env]
 # Use system SDL2 headers/libs (no pkg-config on this system).
-SDL2_INCLUDE_PATH = "/usr/include/SDL2"
+SDL2_INCLUDE_PATH = "/home/z/.local-sdl/usr/include/SDL2"
+SDL2_LIBRARY_PATH = "/home/z/.local-sdl/usr/lib/x86_64-linux-gnu"

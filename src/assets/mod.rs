@@ -161,6 +161,10 @@ impl AssetStore {
             player.toggle_pause();
         }
     }
+
+    /// No libmpv on this system: clicking a video is a no-op.
+    #[cfg(not(all(feature = "media-mpv", has_mpv)))]
+    pub fn toggle_video(&mut self, _url: &str) {}
 }
 
 fn is_svg_url(url: &str) -> bool {

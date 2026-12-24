@@ -17,7 +17,8 @@ use sdl2htmlmaniac::events::{describe_target, EventListener, EventSystem};
 use sdl2htmlmaniac::html;
 use sdl2htmlmaniac::ipc::{Command, IpcServer, Response};
 use sdl2htmlmaniac::layout::{
-    find_box_by_element, layout_document, LayoutBox, LayoutContext, PixelPoint,
+    apply_paint_overrides_to_tree, find_box_by_element, find_box_by_ptr, layout_document,
+    LayoutBox, LayoutContext, PixelPoint,
 };
 use sdl2htmlmaniac::render;
 
@@ -141,6 +142,16 @@ fn main() -> Result<()> {
         .event_pump()
         .map_err(|e| anyhow!("Failed to create event pump: {}", e))?;
 
+    // `--profile <frames>`: run the live loop for N frames headless and print
+    // frame-time statistics (mean / p95 / max, plus relayout counts). Used to
+    // verify animation, scroll and hover performance without a debugger.
+    let profile_frames: u64 = args
+        .iter()
+        .position(|a| a == "--profile")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
     // One renderer for the whole session: it owns the font manager, and
     // recreating it per frame used to reload every font ~60 times a second.
     let mut renderer = render::Renderer::new(&mut canvas);
@@ -150,6 +161,8 @@ fn main() -> Result<()> {
     // stay alive for the rest of the session.
     let mut _active_cursor: Option<Cursor> = None;
     let mut running = true;
+    let mut profile_durations: Vec<Duration> = Vec::new();
+    let mut profile_relayouts: u64 = 0;
     while running {
         let frame_start = Instant::now();
         for event in event_pump.poll_iter() {
@@ -232,10 +245,19 @@ fn main() -> Result<()> {
 
         if app.dirty {
             app.relayout();
+            profile_relayouts += 1;
         }
         app.register_web_fonts(&mut renderer);
 
         renderer.render(&app.layout, &app.ctx, app.scroll_y);
+
+        if profile_frames > 0 {
+            profile_durations.push(frame_start.elapsed());
+            if profile_durations.len() as u64 >= profile_frames {
+                report_profile(&profile_durations, profile_relayouts);
+                return Ok(());
+            }
+        }
 
         // Frame pacing. When vsync is active `present()` already blocks until
         // the display's next refresh, so only the remainder of a 60 Hz frame
@@ -247,6 +269,41 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Print frame-time statistics for `--profile <frames>` runs.
+fn report_profile(durations: &[Duration], relayouts: u64) {
+    if durations.is_empty() {
+        return;
+    }
+    let mut millis: Vec<f64> = durations
+        .iter()
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .collect();
+    millis.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mean = millis.iter().sum::<f64>() / millis.len() as f64;
+    let p95 = millis[(millis.len() as f32 * 0.95) as usize % millis.len()];
+    let max = millis[millis.len() - 1];
+    let fps_budget = 1000.0 / 16.667;
+    let achieved = if mean > 0.0 { 1000.0 / mean } else { 0.0 };
+    println!(
+        "profile: {} frames | mean {:.2} ms ({:.0} fps equivalent) | p95 {:.2} ms | max {:.2} ms | relayouts {} ({:.0} per 60 frames)",
+        millis.len(),
+        mean,
+        achieved,
+        p95,
+        max,
+        relayouts,
+        relayouts as f64 / millis.len() as f64 * 60.0,
+    );
+    let over_budget = millis.iter().filter(|m| **m > 16.667).count();
+    println!(
+        "profile: frames over 16.7 ms budget: {} / {} ({:.1}%) — vsync targets {:.0} fps",
+        over_budget,
+        millis.len(),
+        over_budget as f64 * 100.0 / millis.len() as f64,
+        fps_budget,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +361,15 @@ struct App {
     last_click_at: Option<Instant>,
     last_click_target: Option<usize>,
     dirty: bool,
+    /// Paint-only override values to hot-swap into the existing layout tree
+    /// without a relayout (`opacity`, `transform`, colours, filters…).
+    /// Built by [`App::update_style_overrides`], applied by
+    /// [`App::apply_paint_overrides`].
+    paint_overrides: HashMap<usize, Vec<(String, String)>>,
+    /// Pre-animation value of every overridden (element, property) pair, so a
+    /// finished transition or a cleared pseudo-class can restore the base
+    /// value on the paint-only path (a relayout recomputes it anyway).
+    override_bases: HashMap<(usize, String), String>,
     /// Directory of the loaded document, used to resolve relative links.
     base_dir: Option<PathBuf>,
     /// Web fonts (@font-face) that still need handing to the renderer.
@@ -378,6 +444,8 @@ impl App {
             last_pointer: None,
             in_hover_refresh: false,
             dirty: false,
+            paint_overrides: HashMap::new(),
+            override_bases: HashMap::new(),
         })
     }
 
@@ -474,11 +542,19 @@ impl App {
         }
     }
 
-    /// Advance running @keyframes animations and transitions, and rebuild
-    /// the per-element style overrides consumed by `compute_style`.
+    /// Advance running @keyframes animations and transitions, and update the
+    /// per-element style overrides consumed by the engine.
+    ///
+    /// Split, the way a browser is: animated properties that only repaint
+    /// (`opacity`, `transform`, colours, filters, shadows, …) are hot-swapped
+    /// into the existing layout tree — no relayout, no cache invalidation, so
+    /// a 60 fps animation costs one style patch plus the GPU blits it changes.
+    /// Only genuinely geometric properties (width, margins, font-size, …)
+    /// schedule a full relayout, like the browser's layout invalidation.
     fn tick_animations(&mut self) {
         let now = Instant::now();
-        let mut changed = false;
+        let mut geometry_changed = false;
+        let mut values_changed = false;
 
         // ---- @keyframes animations ----
         let mut anim_map: HashMap<usize, HashMap<String, String>> = HashMap::new();
@@ -492,22 +568,75 @@ impl App {
             }
         }
         if anim_map != self.anim_overrides {
+            // Which (element, property) pairs appeared, changed or vanished?
+            for (ptr, props) in &anim_map {
+                let old = self.anim_overrides.get(ptr);
+                for (prop, value) in props {
+                    let same = old.and_then(|o| o.get(prop)) == Some(value);
+                    if !same {
+                        values_changed = true;
+                        if css::is_geometry_property(prop) {
+                            geometry_changed = true;
+                        }
+                    }
+                }
+            }
+            for (ptr, old_props) in &self.anim_overrides {
+                match anim_map.get(ptr) {
+                    Some(new_props) => {
+                        for prop in old_props.keys() {
+                            if !new_props.contains_key(prop) {
+                                values_changed = true;
+                                if css::is_geometry_property(prop) {
+                                    geometry_changed = true;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        for prop in old_props.keys() {
+                            values_changed = true;
+                            if css::is_geometry_property(prop) {
+                                geometry_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
             self.anim_overrides = anim_map;
-            changed = true;
         }
 
         // ---- transitions ----
         let updates = self.transitions.update();
-        if !updates.is_empty() {
-            changed = true;
-        }
-        for (key, value) in updates {
-            if let Some((ptr, prop)) = split_transition_key(&key) {
-                self.transition_overrides
+        let mut transition_changed = false;
+        let mut transition_map: HashMap<usize, HashMap<String, String>> = HashMap::new();
+        for (key, value) in &updates {
+            if let Some((ptr, prop)) = split_transition_key(key) {
+                // Skip writes that do not change the value.
+                let same = self
+                    .transition_overrides
+                    .get(&ptr)
+                    .and_then(|props| props.get(&prop))
+                    == Some(value);
+                if same {
+                    continue;
+                }
+                transition_changed = true;
+                if css::is_geometry_property(&prop) {
+                    geometry_changed = true;
+                }
+                transition_map
                     .entry(ptr)
                     .or_default()
-                    .insert(prop, value);
+                    .insert(prop, value.clone());
             }
+        }
+        values_changed |= transition_changed;
+        for (ptr, props) in transition_map {
+            self.transition_overrides
+                .entry(ptr)
+                .or_default()
+                .extend(props);
         }
         // Drop overrides for transitions that finished; the IPC override
         // stylesheet already carries their end value.
@@ -521,20 +650,143 @@ impl App {
                     .has_transition(&format!("{}:{}", ptr, prop))
             })
             .collect();
-        for (ptr, prop) in ended {
-            changed = true;
-            if let Some(props) = self.transition_overrides.get_mut(&ptr) {
-                props.remove(&prop);
+        for (ptr, prop) in &ended {
+            if css::is_geometry_property(prop) {
+                geometry_changed = true;
+            }
+            if let Some(props) = self.transition_overrides.get_mut(ptr) {
+                props.remove(prop);
                 if props.is_empty() {
-                    self.transition_overrides.remove(&ptr);
+                    self.transition_overrides.remove(ptr);
                 }
             }
         }
-
-        if changed {
-            self.rebuild_style_overrides();
-            self.dirty = true;
+        if !ended.is_empty() {
+            values_changed = true;
         }
+
+        if !values_changed {
+            return;
+        }
+
+        // Recombine the override maps; learn what changed for the paint path.
+        let paint_changed = self.update_style_overrides();
+        if geometry_changed {
+            self.dirty = true; // full relayout re-derives every style
+        } else if paint_changed {
+            self.apply_paint_overrides();
+        }
+    }
+
+    /// Recombine anim/transition/pseudo overrides into `ctx.style_overrides`
+    /// (the cascade priority is hover < focus < active < transition <
+    /// keyframes) and build the paint-only diff: base-value restorations for
+    /// overrides that disappeared plus the new paint-only values.
+    ///
+    /// Returns whether any paint-only override changed (the caller then applies
+    /// it to the layout tree); geometric changes are reported via
+    /// [`css::is_geometry_property`] by the callers and lead to a relayout.
+    fn update_style_overrides(&mut self) -> bool {
+        let mut combined: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+        for (ptr, props) in &self.anim_overrides {
+            combined.insert(*ptr, props.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        }
+        for (ptr, props) in &self.hover_overrides {
+            let entry = combined.entry(*ptr).or_default();
+            for (k, v) in props {
+                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
+            }
+        }
+        for (ptr, props) in &self.focus_overrides {
+            let entry = combined.entry(*ptr).or_default();
+            for (k, v) in props {
+                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
+            }
+        }
+        for (ptr, props) in &self.active_overrides {
+            let entry = combined.entry(*ptr).or_default();
+            for (k, v) in props {
+                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
+            }
+        }
+        for (ptr, props) in &self.transition_overrides {
+            let entry = combined.entry(*ptr).or_default();
+            for (k, v) in props {
+                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
+            }
+        }
+        self.ctx.style_overrides = combined;
+
+        // Diff the combined map against the paint overrides we applied last
+        // time. New or changed paint-only properties are applied directly to
+        // the layout tree; disappearing ones restore their pre-animation value.
+        let mut paint: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+        let mut changed = false;
+        for (ptr, props) in &self.ctx.style_overrides {
+            let old = self.paint_overrides.get(ptr);
+            for (prop, value) in props {
+                if !css::is_paint_only_property(prop) {
+                    continue; // handled by relayout; never hot-applied
+                }
+                let same = old.and_then(|o| o.iter().find(|(p, _)| p == prop)) == Some(&(prop.clone(), value.clone()));
+                if !same {
+                    changed = true;
+                }
+                // Capture the base value the first time this pair is
+                // overridden; the tree still holds it (the paint path has not
+                // touched this pair, and a relayout has not baked it yet).
+                let key = (*ptr, prop.clone());
+                if !self.override_bases.contains_key(&key) {
+                    if let Some(base) = self.tree_property_value(*ptr, prop) {
+                        self.override_bases.insert(key, base);
+                    }
+                }
+                paint.entry(*ptr).or_default().push((prop.clone(), value.clone()));
+            }
+        }
+        for (ptr, old_props) in &self.paint_overrides {
+            for (prop, _) in old_props {
+                if self
+                    .ctx
+                    .style_overrides
+                    .get(ptr)
+                    .map(|m| m.iter().any(|(p, _)| p == prop))
+                    != Some(true)
+                {
+                    // Override gone (transition ended, :hover left, …):
+                    // restore the base value on the paint path.
+                    let key = (*ptr, prop.clone());
+                    if let Some(base) = self.override_bases.get(&key) {
+                        changed = true;
+                        paint.entry(*ptr).or_default().push((prop.clone(), base.clone()));
+                    }
+                    self.override_bases.remove(&key);
+                }
+            }
+        }
+        self.paint_overrides = paint;
+        changed
+    }
+
+    /// Current value of `prop` on the laid-out box for `ptr` (for base-value
+    /// capture and diagnostics).
+    fn tree_property_value(&self, ptr: usize, prop: &str) -> Option<String> {
+        find_box_by_ptr(&self.layout, ptr)
+            .and_then(|b| css::style_property_value(&b.style, prop))
+    }
+
+    /// Hot-swap the paint-only overrides into the existing layout tree.
+    ///
+    /// This is what makes animations cheap: no relayout, no `frame_epoch`
+    /// bump, so every cached gradient / shadow / effect texture stays valid
+    /// and the frame is only the work the animation actually changed.
+    fn apply_paint_overrides(&mut self) {
+        apply_paint_overrides_to_tree(
+            &mut self.layout,
+            &self.paint_overrides,
+            self.ctx.root_font_size,
+            self.ctx.root_font_size,
+        );
     }
 
     /// Scroll by delta pixels, clamped to content bounds.
@@ -547,19 +799,21 @@ impl App {
 
     fn handle_wheel(&mut self, dx: f32, dy: f32, mouse_x: i32, mouse_y: i32) {
         // Scroll the innermost scrollable container under the pointer, else the
-        // document itself.
+        // document itself. The main document scroll does NOT invalidate
+        // layout: the renderer takes `scroll_y` directly, so scrolling is a
+        // pure repaint (a relayout per wheel tick is what made scrolling
+        // crawl). Inner scroll containers do relayout — their children are
+        // translated at layout time.
         if !self.scroll_inner_at(mouse_x, mouse_y, dy) {
             self.scroll_by(dy);
         }
         // Dispatch wheel event on hovered/pointed element if any.
         if let Some(ref el) = self.hovered_element.clone() {
             self.dispatch_event("wheel", el);
-        } else {
-            // best-effort: no element known
         }
-        // The page moved under the pointer, so the hover target changed too.
+        // The page moved under the pointer, so the hover target may have
+        // changed; set_hover_chain decides whether anything needs repainting.
         self.refresh_hover_at(mouse_x, mouse_y);
-        self.dirty = true;
         let _ = dx;
     }
 
@@ -622,6 +876,7 @@ impl App {
 
     fn set_pseudo_overrides(&mut self, element: &html::Handle, pseudo: &str, enabled: bool) {
         let ptr = Rc::as_ptr(element) as usize;
+        let mut geometry_changed = false;
         if enabled {
             let props = self.pseudo_declarations_for(element, pseudo);
             if props.is_empty() {
@@ -640,6 +895,9 @@ impl App {
                             if &old_val != new_val && lbox.style.transitions.iter().any(|t| t.property == *prop || t.property == "all") {
                                 transitions_to_start.push((prop.clone(), old_val, new_val.clone()));
                             }
+                        }
+                        if css::is_geometry_property(prop) {
+                            geometry_changed = true;
                         }
                     }
                 }
@@ -666,6 +924,18 @@ impl App {
                 _ => return,
             }.map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
 
+            // Base values to transition back to: captured when the override
+            // was first applied (the tree still holds the animated value, so
+            // the base has to come from the override-base map).
+            let base_props: Vec<(String, String)> = old_props
+                .iter()
+                .filter_map(|(prop, _)| {
+                    self.override_bases
+                        .get(&(ptr, prop.clone()))
+                        .map(|base| (prop.clone(), base.clone()))
+                })
+                .collect();
+
             match pseudo {
                 "hover" => { self.hover_overrides.remove(&ptr); }
                 "active" => { self.active_overrides.remove(&ptr); }
@@ -674,15 +944,17 @@ impl App {
             }
 
             if !old_props.is_empty() {
-                // Recompute base and transition back.
-                self.rebuild_style_overrides();
-                self.layout = layout_document(&self.dom.document, &self.stylesheets, &self.ctx);
-                if let Some(lbox) = find_box_by_element(&self.layout, element) {
-                    for (prop, old_val) in old_props {
-                        if let Some(base_val) = css::style_property_value(&lbox.style, &prop) {
-                            if base_val != old_val {
-                                if let Some(tr) = lbox.style.transitions.iter().find(|t| t.property == prop || t.property == "all").cloned() {
-                                    self.transitions.start_transition(&ptr.to_string(), &tr, old_val, base_val);
+                // Transition back to the base values (reverse transitions),
+                // reading the transition definitions from the laid-out box.
+                for (prop, old_val) in &old_props {
+                    if css::is_geometry_property(prop) {
+                        geometry_changed = true;
+                    }
+                    if let Some((_, base_val)) = base_props.iter().find(|(p, _)| p == prop) {
+                        if base_val != old_val {
+                            if let Some(lbox) = find_box_by_element(&self.layout, element) {
+                                if let Some(tr) = lbox.style.transitions.iter().find(|t| t.property == *prop || t.property == "all").cloned() {
+                                    self.transitions.start_transition(&ptr.to_string(), &tr, old_val.clone(), base_val.clone());
                                 }
                             }
                         }
@@ -690,8 +962,15 @@ impl App {
                 }
             }
         }
-        self.rebuild_style_overrides();
-        self.dirty = true;
+        // Paint-only pseudo changes (a hover card changing background colour,
+        // shadow and transform) apply straight to the tree — a full relayout
+        // for every mouse move is what made hover transitions crawl.
+        let paint_changed = self.update_style_overrides();
+        if geometry_changed {
+            self.dirty = true;
+        } else if paint_changed {
+            self.apply_paint_overrides();
+        }
     }
 
     fn handle_mouse_down(&mut self, mouse_btn: MouseButton, x: i32, y: i32) {
@@ -1403,27 +1682,21 @@ impl App {
         }
         self.hover_elements = elements;
 
-        self.rebuild_style_overrides();
-        self.dirty = true;
-
+        // Start forward transitions from the current (pre-hover) tree values.
         for (element, prop, value) in additions {
             self.maybe_start_transition_for_element(&element, &prop, &value);
         }
 
-        if !removals.is_empty() {
-            // Lay out once against the non-hovered style to find the value the
-            // transition should run back to.
-            self.layout = layout_document(&self.dom.document, &self.stylesheets, &self.ctx);
-            for (ptr, element, prop, old_value) in removals {
-                let Some(box_ref) = find_box_by_element(&self.layout, &element) else {
-                    continue;
-                };
-                let Some(base_value) = css::style_property_value(&box_ref.style, &prop) else {
-                    continue;
-                };
-                if base_value == old_value {
-                    continue;
-                }
+        // Start reverse transitions back to the captured base values — no
+        // relayout needed to discover them.
+        for (ptr, element, prop, old_value) in removals {
+            let Some(base_value) = self.override_bases.get(&(ptr, prop.clone())).cloned() else {
+                continue;
+            };
+            if base_value == old_value {
+                continue;
+            }
+            if let Some(box_ref) = find_box_by_element(&self.layout, &element) {
                 if let Some(transition) = box_ref
                     .style
                     .transitions
@@ -1439,6 +1712,35 @@ impl App {
                     );
                 }
             }
+        }
+
+        // Combine the override maps. Paint-only hover changes (the classic
+        // card lift: background, shadow, transform) patch the layout tree
+        // directly; geometry-affecting ones still schedule a relayout.
+        let geometry_changed = self
+            .hover_overrides
+            .keys()
+            .chain(previous_overrides.keys())
+            .flat_map(|ptr| {
+                self.hover_overrides
+                    .get(ptr)
+                    .map(|m| m.keys())
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        previous_overrides
+                            .get(ptr)
+                            .map(|m| m.keys())
+                            .into_iter()
+                            .flatten(),
+                    )
+            })
+            .any(|prop| css::is_geometry_property(prop));
+        let paint_changed = self.update_style_overrides();
+        if geometry_changed {
+            self.dirty = true;
+        } else if paint_changed {
+            self.apply_paint_overrides();
         }
     }
 
@@ -1562,39 +1864,6 @@ impl App {
         if old_value == new_value { return; }
         let ptr = Rc::as_ptr(element) as usize;
         self.transitions.start_transition(&ptr.to_string(), &transition, old_value, new_value.to_string());
-    }
-
-    fn rebuild_style_overrides(&mut self) {
-        let mut combined: HashMap<usize, Vec<(String, String)>> = HashMap::new();
-        for (ptr, props) in &self.anim_overrides {
-            combined.insert(*ptr, props.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-        }
-        // order: hover < focus < active < transition/animation? keep transitions last
-        for (ptr, props) in &self.hover_overrides {
-            let entry = combined.entry(*ptr).or_default();
-            for (k, v) in props {
-                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
-            }
-        }
-        for (ptr, props) in &self.focus_overrides {
-            let entry = combined.entry(*ptr).or_default();
-            for (k, v) in props {
-                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
-            }
-        }
-        for (ptr, props) in &self.active_overrides {
-            let entry = combined.entry(*ptr).or_default();
-            for (k, v) in props {
-                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
-            }
-        }
-        for (ptr, props) in &self.transition_overrides {
-            let entry = combined.entry(*ptr).or_default();
-            for (k, v) in props {
-                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
-            }
-        }
-        self.ctx.style_overrides = combined;
     }
 
     /// Apply an IPC command to the live document.
