@@ -1822,12 +1822,6 @@ fn apply_declaration(
                 style.justify_self = k;
             }
         }
-        "row-gap" => {
-            if let Some(l) = value.as_length() {
-                style.grid_gap = l;
-            }
-        }
-
         // Transforms
         "transform" => {
             if let DeclarationValue::Transform(t) = value {
@@ -2787,10 +2781,10 @@ pub fn style_property_value(style: &ComputedStyle, property: &str) -> Option<Str
         "border-right-color" => color_to_string(style.border_color_at(1)),
         "border-bottom-color" => color_to_string(style.border_color_at(2)),
         "border-left-color" => color_to_string(style.border_color_at(3)),
-        "border-top-style" => style.border_style_at(0).as_str(),
-        "border-right-style" => style.border_style_at(1).as_str(),
-        "border-bottom-style" => style.border_style_at(2).as_str(),
-        "border-left-style" => style.border_style_at(3).as_str(),
+        "border-top-style" => style.border_style_at(0).as_str().to_string(),
+        "border-right-style" => style.border_style_at(1).as_str().to_string(),
+        "border-bottom-style" => style.border_style_at(2).as_str().to_string(),
+        "border-left-style" => style.border_style_at(3).as_str().to_string(),
         "border-collapse" => style.border_collapse.clone(),
         "outline-width" => style.outline_width.to_string(),
         "outline-style" => style.outline_style.to_string(),
@@ -3134,7 +3128,7 @@ mod tests {
 /// priority by the layout engine so that plain HTML renders sensibly even
 /// without an external stylesheet.
 pub fn ua_stylesheet() -> &'static str {
-    "
+    r#"
     html, body { display: block; margin: 0; }
     address, article, aside, blockquote, dd, details, dialog, div, dl, dt,
     fieldset, figcaption, figure, footer, form, header, hgroup, main, nav,
@@ -3196,8 +3190,8 @@ pub fn ua_stylesheet() -> &'static str {
     head, title, meta, link, base, style, script, template, option, optgroup,
     datalist, source, track, param, area, col, colgroup { display: none; }
     [hidden] { display: none; }
-    [dir="rtl" i] { direction: rtl; }
-    [dir="ltr" i] { direction: ltr; }
+    [dir="rtl"] { direction: rtl; }
+    [dir="ltr"] { direction: ltr; }
     bdo[dir] { unicode-bidi: bidi-override; }
     html, body { color: #000000; }
     body { display: block; background-color: #ffffff; }
@@ -3224,7 +3218,7 @@ pub fn ua_stylesheet() -> &'static str {
     input[type="radio"] { border-radius: 50%; }
     textarea { white-space: pre-wrap; }
     iframe { border: 2px inset #808080; }
-    "
+    "#
 }
 
 /// Lazily parsed UA stylesheet for reuse across layouts.

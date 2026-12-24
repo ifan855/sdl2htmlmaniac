@@ -261,7 +261,7 @@ pub(crate) fn layout_table(
         }
     }
     // Explicit row heights win when they are larger.
-    for (row_idx, (_, row_style, _)) in all_rows.iter().enumerate().take(row_heights.len()) {
+    for (row_idx, (_, row_style, _, _)) in all_rows.iter().enumerate().take(row_heights.len()) {
         let row_font = row_style.font_size.to_px(
             ctx.root_font_size,
             ctx.root_font_size,

@@ -1350,7 +1350,7 @@ fn draw_text_run(
 
 /// Trim `line` until it plus an ellipsis fits `max_width`.
 fn ellipsize_line(line: &mut String, opts: &font::TextOptions, max_width: f32) {
-    if max_width <= 0.0 || font::measure_line(line, opts) <= max_width {
+    if max_width <= 0.0 || font::measure_line(line.as_str(), opts) <= max_width {
         return;
     }
     while !line.is_empty() {
