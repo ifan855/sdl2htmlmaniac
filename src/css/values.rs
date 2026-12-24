@@ -735,6 +735,33 @@ pub enum Transform {
 }
 
 impl Transform {
+    /// Serialize back into CSS syntax (used by transitions and computed style).
+    pub fn to_css_string(&self) -> String {
+        match self {
+            Transform::None => "none".to_string(),
+            Transform::Translate { x, y } => format!("translate({}, {})", x, y),
+            Transform::TranslateX(x) => format!("translateX({})", x),
+            Transform::TranslateY(y) => format!("translateY({})", y),
+            Transform::Scale { x, y } => format!("scale({}, {})", x, y),
+            Transform::ScaleX(x) => format!("scaleX({})", x),
+            Transform::ScaleY(y) => format!("scaleY({})", y),
+            Transform::Rotate(angle) => format!("rotate({}deg)", angle.0),
+            Transform::Skew { x, y } => format!("skew({}deg, {}deg)", x.0, y.0),
+            Transform::SkewX(angle) => format!("skewX({}deg)", angle.0),
+            Transform::SkewY(angle) => format!("skewY({}deg)", angle.0),
+            Transform::Matrix(m) => format!(
+                "matrix({}, {}, {}, {}, {}, {})",
+                m[0], m[1], m[2], m[3], m[4], m[5]
+            ),
+            Transform::List(list) => list
+                .iter()
+                .map(|item| item.to_css_string())
+                .filter(|item| item != "none")
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Transform> {
         let s = s.trim();
         if s == "none" {

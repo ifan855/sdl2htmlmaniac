@@ -236,10 +236,214 @@ pub fn start_animation(
     }
 }
 
+/// Split a CSS value into space-separated components, keeping `fn(...)`
+/// groups (which may contain spaces and commas) together.
+fn split_value_tokens(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in value.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Split `name(args)` into its name and argument text.
+fn split_function(token: &str) -> Option<(String, String)> {
+    let open = token.find('(')?;
+    if !token.ends_with(')') || open == 0 {
+        return None;
+    }
+    let name = token[..open].to_string();
+    let args = token[open + 1..token.len() - 1].to_string();
+    Some((name, args))
+}
+
+/// Parse `<number><unit>` such as `12px`, `45deg`, `1.05` or `50%`.
+fn number_with_unit(token: &str) -> Option<(f32, String)> {
+    let split = token
+        .find(|c: char| c.is_alphabetic() || c == '%')
+        .unwrap_or(token.len());
+    let (number, unit) = token.split_at(split);
+    let value = number.trim().parse::<f32>().ok()?;
+    Some((value, unit.to_string()))
+}
+
+fn format_number(value: f32) -> String {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    if (rounded - rounded.trunc()).abs() < f32::EPSILON {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{}", rounded)
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Interpolate one component of a value list.
+fn interpolate_token(from: &str, to: &str, t: f32) -> Option<String> {
+    if from == to {
+        return Some(from.to_string());
+    }
+    if let (Some(c1), Some(c2)) = (
+        crate::css::values::Color::parse(from),
+        crate::css::values::Color::parse(to),
+    ) {
+        let r = lerp(c1.r as f32, c2.r as f32, t).round() as u8;
+        let g = lerp(c1.g as f32, c2.g as f32, t).round() as u8;
+        let b = lerp(c1.b as f32, c2.b as f32, t).round() as u8;
+        let a = lerp(c1.a, c2.a, t);
+        return Some(format!("rgba({}, {}, {}, {:.3})", r, g, b, a));
+    }
+    if let (Some((name_a, args_a)), Some((name_b, args_b))) =
+        (split_function(from), split_function(to))
+    {
+        if name_a.eq_ignore_ascii_case(&name_b) {
+            let inner = interpolate_value(&args_a, &args_b, t)?;
+            return Some(format!("{}({})", name_a, inner));
+        }
+        return None;
+    }
+    if let (Some((v1, u1)), Some((v2, u2))) = (number_with_unit(from), number_with_unit(to)) {
+        if u1.eq_ignore_ascii_case(&u2) {
+            return Some(format!("{}{}", format_number(lerp(v1, v2, t)), u1));
+        }
+        // A zero of one unit can adopt the other side's unit.
+        if v1 == 0.0 {
+            return Some(format!("{}{}", format_number(lerp(0.0, v2, t)), u2));
+        }
+        if v2 == 0.0 {
+            return Some(format!("{}{}", format_number(lerp(v1, 0.0, t)), u1));
+        }
+        return None;
+    }
+    None
+}
+
+/// Interpolate two same-shaped value lists (transform, filter, shadows, ...).
+fn interpolate_value(from: &str, to: &str, t: f32) -> Option<String> {
+    let a = split_value_tokens(from);
+    let b = split_value_tokens(to);
+    if a.len() != b.len() {
+        return None;
+    }
+    if a.is_empty() {
+        return Some("none".to_string());
+    }
+    let mut out = Vec::with_capacity(a.len());
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        out.push(interpolate_token(ta, tb, t)?);
+    }
+    Some(out.join(" "))
+}
+
+/// The identity value of one transform/filter function, e.g. `translateY(0px)`.
+/// Only transforms and filters are expanded: other functions (`url(...)`,
+/// gradients) have no meaningful identity and keep the swap fallback.
+fn identity_function(token: &str) -> Option<String> {
+    let (name, args) = split_function(token)?;
+    let lower = name.to_lowercase();
+    let known = [
+        "translate", "translatex", "translatey", "translate3d",
+        "scale", "scalex", "scaley", "scale3d",
+        "rotate", "rotatex", "rotatey", "rotatez", "rotate3d",
+        "skew", "skewx", "skewy",
+        "matrix", "matrix3d",
+        "blur", "brightness", "contrast", "grayscale", "sepia",
+        "invert", "saturate", "hue-rotate", "opacity",
+    ];
+    if !known.contains(&lower.as_str()) {
+        return None;
+    }
+    let scale_like = lower.starts_with("scale");
+    let parts = split_value_tokens(&args);
+    if parts.is_empty() {
+        return Some(format!("{}({})", name, if scale_like { "1" } else { "0" }));
+    }
+    let identity: Vec<String> = parts
+        .iter()
+        .map(|arg| {
+            let unit = number_with_unit(arg).map(|(_, unit)| unit).unwrap_or_default();
+            if scale_like {
+                format!("1{}", unit)
+            } else {
+                format!("0{}", unit)
+            }
+        })
+        .collect();
+    Some(format!("{}({})", name, identity.join(" ")))
+}
+
+/// Replace `none` with the identity form of the other side's function list.
+fn expand_none(side: &str, other: &str) -> Option<String> {
+    if !side.trim().eq_ignore_ascii_case("none") {
+        return Some(side.to_string());
+    }
+    let tokens = split_value_tokens(other);
+    if tokens.is_empty() {
+        return Some("none".to_string());
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut all_functions = true;
+    for token in &tokens {
+        match identity_function(token) {
+            Some(value) => out.push(value),
+            None => all_functions = false,
+        }
+    }
+    if all_functions {
+        return Some(out.join(" "));
+    }
+    // Shadow-like lists (`none` → `0 4px 12px rgba(...)`) fade in from zeros.
+    let mut shadow_like = Vec::with_capacity(tokens.len());
+    for token in &tokens {
+        if let Some(color) = crate::css::values::Color::parse(token) {
+            let _ = color;
+            shadow_like.push("rgba(0, 0, 0, 0)".to_string());
+        } else if let Some((_, unit)) = number_with_unit(token) {
+            shadow_like.push(format!("0{}", unit));
+        } else {
+            return None;
+        }
+    }
+    Some(shadow_like.join(" "))
+}
+
 /// Interpolate between two value strings.
-/// Supports colors, px lengths, and numbers.
+/// Supports colors, numbers, lengths, and function lists (`transform`,
+/// `filter`, shadows) so hover transitions animate instead of snapping.
 pub fn interpolate(from: &str, to: &str, t: f32) -> String {
     let t = t.clamp(0.0, 1.0);
+
+    // `none` is the identity for transform/filter lists (e.g. a card that
+    // lifts by 4px on hover transitions from `translateY(0px)`).
+    if from.trim().eq_ignore_ascii_case("none") || to.trim().eq_ignore_ascii_case("none") {
+        if let (Some(a), Some(b)) = (expand_none(from, to), expand_none(to, from)) {
+            if let Some(value) = interpolate_value(&a, &b, t) {
+                return value;
+            }
+        }
+    }
 
     // Try color interpolation
     if let (Some(c1), Some(c2)) = (
@@ -251,6 +455,11 @@ pub fn interpolate(from: &str, to: &str, t: f32) -> String {
         let b = (c1.b as f32 + (c2.b as f32 - c1.b as f32) * t) as u8;
         let a = c1.a + (c2.a - c1.a) * t;
         return format!("rgba({}, {}, {}, {:.3})", r, g, b, a);
+    }
+
+    // Transform/filter/shorthand value lists.
+    if let Some(value) = interpolate_value(from, to, t) {
+        return value;
     }
 
     // Try length interpolation (px)

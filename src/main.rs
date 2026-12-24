@@ -124,6 +124,13 @@ fn main() -> Result<()> {
                     app.ctx.viewport_height = h as f32;
                     app.dirty = true;
                 }
+                Event::Window {
+                    win_event: WindowEvent::Leave,
+                    ..
+                } => {
+                    // Pointer left the window: nothing is hovered any more.
+                    app.clear_hover();
+                }
                 Event::MouseButtonDown { mouse_btn, x, y, .. } => {
                     app.handle_mouse_down(mouse_btn, x, y);
                 }
@@ -227,6 +234,13 @@ struct App {
     focus_overrides: HashMap<usize, HashMap<String, String>>,
     /// element currently under the pointer
     hovered_element: Option<html::Handle>,
+    /// element ptr → handle for every element that currently has hover
+    /// overrides (used to start reverse transitions).
+    hover_elements: HashMap<usize, html::Handle>,
+    /// `:hover` chain: the pointer's element plus all of its ancestors.
+    /// CSS applies `:hover` to every element in this chain, so a card stays
+    /// hovered while the pointer is over one of its children.
+    hover_chain: Vec<html::Handle>,
     /// element currently pressed
     active_element: Option<html::Handle>,
     /// element currently focused (clicked)
@@ -249,6 +263,11 @@ struct App {
     fonts_dirty: bool,
     /// CSS `cursor` under the pointer, applied to the OS cursor.
     cursor_name: String,
+    /// Last known pointer position (used to refresh `:hover` after a scroll
+    /// or relayout moves the page under a stationary pointer).
+    last_pointer: Option<(i32, i32)>,
+    /// Guard against hover -> relayout -> hover feedback loops.
+    in_hover_refresh: bool,
 }
 
 impl App {
@@ -293,6 +312,8 @@ impl App {
             active_overrides: HashMap::new(),
             focus_overrides: HashMap::new(),
             hovered_element: None,
+            hover_chain: Vec::new(),
+            hover_elements: HashMap::new(),
             active_element: None,
             focused_element: None,
             scroll_y: 0.0,
@@ -307,6 +328,8 @@ impl App {
             base_dir,
             fonts_dirty: true,
             cursor_name: "default".to_string(),
+            last_pointer: None,
+            in_hover_refresh: false,
             dirty: false,
         })
     }
@@ -348,6 +371,8 @@ impl App {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
         self.start_animations();
         self.dirty = false;
+        // A relayout can move elements under a stationary pointer.
+        self.refresh_hover();
     }
 
     /// Find elements with `animation:` declarations that have @keyframes
@@ -482,7 +507,8 @@ impl App {
         } else {
             // best-effort: no element known
         }
-        // After scroll, refresh hover under last known position is not tracked; leave as-is.
+        // The page moved under the pointer, so the hover target changed too.
+        self.refresh_hover_at(mouse_x, mouse_y);
         self.dirty = true;
         let _ = dx;
     }
@@ -863,6 +889,32 @@ impl App {
         self.dirty = true;
     }
 
+    /// Move a `<select>` to its next `<option>` (wrapping around).
+    fn cycle_select(&mut self, element: &html::Handle) {
+        let options: Vec<html::Handle> = html::children(element)
+            .into_iter()
+            .filter(|c| html::tag_name(c).as_deref() == Some("option"))
+            .collect();
+        if options.is_empty() {
+            return;
+        }
+        let current = options
+            .iter()
+            .position(|o| html::get_attribute(o, "selected").is_some());
+        let next = match current {
+            Some(index) => (index + 1) % options.len(),
+            None => 0,
+        };
+        for (index, option) in options.iter().enumerate() {
+            if index == next {
+                set_dom_attribute(option, "selected", "");
+            } else {
+                remove_dom_attribute(option, "selected");
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Toggle a checkbox, or select a radio button within its group.
     fn toggle_checked(&mut self, element: &html::Handle) {
         let input_type = html::get_attribute(element, "type")
@@ -1012,6 +1064,7 @@ impl App {
 
     /// Handle mouse motion: update :hover state and apply hover rules.
     fn handle_mouse_move(&mut self, x: i32, y: i32) {
+        self.last_pointer = Some((x, y));
         let content_y = y as f32 + self.scroll_y;
         let target = pick_box(&self.layout, x as f32, content_y).map(|b| b.element.clone());
 
@@ -1047,8 +1100,6 @@ impl App {
         if same {
             return;
         }
-        let old = self.hovered_element.clone();
-        self.hovered_element = target.clone();
 
         // CSS `cursor` follows the topmost element under the pointer.
         self.cursor_name = target
@@ -1057,17 +1108,313 @@ impl App {
             .map(|b| b.style.cursor.clone())
             .unwrap_or_else(|| "default".to_string());
 
-        if let Some(ref old_el) = old {
-            self.set_pseudo_overrides(old_el, "hover", false);
-            self.dispatch_event("mouseleave", old_el);
-            self.dispatch_event("mouseout", old_el);
+        // Enter/leave fire for every element that joins or leaves the hover
+        // chain, not just the deepest one under the pointer.
+        let previous: HashSet<usize> = self
+            .hover_chain
+            .iter()
+            .map(|el| Rc::as_ptr(el) as usize)
+            .collect();
+        let mut new_chain: Vec<html::Handle> = Vec::new();
+        let mut cursor = target.clone();
+        while let Some(el) = cursor {
+            cursor = html::element_parent_handle(&el);
+            new_chain.push(el);
+        }
+        let incoming: Vec<html::Handle> = new_chain
+            .iter()
+            .rev()
+            .filter(|el| !previous.contains(&(Rc::as_ptr(el) as usize)))
+            .cloned()
+            .collect();
+        let outgoing: Vec<html::Handle> = self
+            .hover_chain
+            .iter()
+            .filter(|el| {
+                !new_chain
+                    .iter()
+                    .any(|new_el| Rc::ptr_eq(new_el, el))
+            })
+            .cloned()
+            .collect();
+
+        self.set_hover_chain(target.clone());
+
+        for el in &outgoing {
+            self.dispatch_event("mouseleave", el);
+            self.dispatch_event("mouseout", el);
+        }
+        for el in &incoming {
+            self.dispatch_event("mouseenter", el);
+            self.dispatch_event("mouseover", el);
+        }
+    }
+
+    /// Re-evaluate the hover chain for a pointer position without dispatching
+    /// motion events (used after scrolling or resizing).
+    fn refresh_hover_at(&mut self, x: i32, y: i32) {
+        let content_y = y as f32 + self.scroll_y;
+        let target = pick_box(&self.layout, x as f32, content_y).map(|b| b.element.clone());
+        self.cursor_name = target
+            .as_ref()
+            .and_then(|el| find_box_by_element(&self.layout, el))
+            .map(|b| b.style.cursor.clone())
+            .unwrap_or_else(|| "default".to_string());
+        self.set_hover_chain(target);
+    }
+
+    /// Drop all hover state (the pointer left the window).
+    fn clear_hover(&mut self) {
+        self.last_pointer = None;
+        self.cursor_name = "default".to_string();
+        self.set_hover_chain(None);
+    }
+
+    /// Re-evaluate the hover chain at the last known pointer position.
+    fn refresh_hover(&mut self) {
+        if self.in_hover_refresh {
+            return;
+        }
+        if let Some((x, y)) = self.last_pointer {
+            self.in_hover_refresh = true;
+            self.refresh_hover_at(x, y);
+            self.in_hover_refresh = false;
+        }
+    }
+
+    /// Recompute `:hover` styling for the hovered element, its ancestors and
+    /// their subtrees, and start/reverse transitions for changed properties.
+    ///
+    /// Only the parts of the tree whose hover state actually changed are
+    /// rescanned, so moving the pointer between two links inside the same card
+    /// neither drops the card's hover state nor restyles the whole document.
+    fn set_hover_chain(&mut self, hovered: Option<html::Handle>) {
+        // New chain: the hovered element, then every ancestor.
+        let mut chain: Vec<html::Handle> = Vec::new();
+        let mut cursor = hovered.clone();
+        while let Some(el) = cursor {
+            cursor = html::element_parent_handle(&el);
+            chain.push(el);
+        }
+        let new_ptrs: Vec<usize> = chain.iter().map(|el| Rc::as_ptr(el) as usize).collect();
+        let old_ptrs: Vec<usize> = self
+            .hover_chain
+            .iter()
+            .map(|el| Rc::as_ptr(el) as usize)
+            .collect();
+        if new_ptrs == old_ptrs {
+            self.hovered_element = hovered;
+            return;
         }
 
-        if let Some(ref new_el) = target {
-            self.set_pseudo_overrides(new_el, "hover", true);
-            self.dispatch_event("mouseenter", new_el);
-            self.dispatch_event("mouseover", new_el);
+        let old_set: HashSet<usize> = old_ptrs.iter().copied().collect();
+        let new_set: HashSet<usize> = new_ptrs.iter().copied().collect();
+
+        // Elements that entered or left the hover chain: their subtrees are the
+        // only places where `:hover` rules can have changed.
+        let mut roots: Vec<html::Handle> = Vec::new();
+        for el in &chain {
+            if !old_set.contains(&(Rc::as_ptr(el) as usize)) {
+                roots.push(el.clone());
+            }
         }
+        for el in &self.hover_chain {
+            if !new_set.contains(&(Rc::as_ptr(el) as usize)) {
+                roots.push(el.clone());
+            }
+        }
+
+        let mut candidates: Vec<html::Handle> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        for el in chain.iter().chain(roots.iter()) {
+            if seen.insert(Rc::as_ptr(el) as usize) {
+                candidates.push(el.clone());
+            }
+        }
+        for el in &roots {
+            let tag = html::tag_name(el).unwrap_or_default();
+            if tag == "html" || tag == "body" {
+                // Restyling the whole page on every hover would be wasteful.
+                continue;
+            }
+            for descendant in html::find_all(el, &|_h: &html::Handle| true) {
+                if seen.insert(Rc::as_ptr(&descendant) as usize) {
+                    candidates.push(descendant);
+                }
+            }
+        }
+
+        let previous_overrides = self.hover_overrides.clone();
+        let previous_elements = self.hover_elements.clone();
+
+        let mut rescanned: HashMap<usize, HashMap<String, String>> = HashMap::new();
+        for el in &candidates {
+            let ptr = Rc::as_ptr(el) as usize;
+            let props = self.hover_declarations(el, &new_set);
+            let entry: HashMap<String, String> = props.into_iter().collect();
+            if !entry.is_empty() {
+                rescanned.insert(ptr, entry);
+            }
+        }
+
+        // Overrides for elements that were not rescanned come from an ancestor
+        // that is still hovered, so they stay exactly as they are.
+        let mut merged: HashMap<usize, HashMap<String, String>> = HashMap::new();
+        for (ptr, props) in &previous_overrides {
+            if !seen.contains(ptr) {
+                merged.insert(*ptr, props.clone());
+            }
+        }
+
+        // Anything rescanned that lost or changed a value transitions back.
+        let mut removals: Vec<(usize, html::Handle, String, String)> = Vec::new();
+        for (ptr, old_props) in &previous_overrides {
+            if !seen.contains(ptr) {
+                continue;
+            }
+            let Some(element) = previous_elements.get(ptr).cloned() else {
+                continue;
+            };
+            for (prop, old_value) in old_props {
+                let unchanged = rescanned
+                    .get(ptr)
+                    .and_then(|props| props.get(prop))
+                    .map(|value| value == old_value)
+                    .unwrap_or(false);
+                if !unchanged {
+                    removals.push((*ptr, element.clone(), prop.clone(), old_value.clone()));
+                }
+            }
+        }
+
+        // New or changed values transition from the current computed value.
+        let mut additions: Vec<(html::Handle, String, String)> = Vec::new();
+        for el in &candidates {
+            let ptr = Rc::as_ptr(el) as usize;
+            let Some(new_props) = rescanned.get(&ptr) else {
+                continue;
+            };
+            let old_props = previous_overrides.get(&ptr);
+            for (prop, value) in new_props {
+                let changed = match old_props.and_then(|old| old.get(prop)) {
+                    Some(old_value) => old_value != value,
+                    None => true,
+                };
+                if changed {
+                    additions.push((el.clone(), prop.clone(), value.clone()));
+                }
+            }
+        }
+
+        for (ptr, props) in rescanned {
+            merged.insert(ptr, props);
+        }
+        self.hover_overrides = merged;
+        self.hovered_element = hovered;
+        self.hover_chain = chain;
+
+        // Remember which element owns each override (needed for transitions).
+        let mut elements: HashMap<usize, html::Handle> = HashMap::new();
+        for ptr in self.hover_overrides.keys() {
+            if let Some(el) = previous_elements.get(ptr) {
+                elements.insert(*ptr, el.clone());
+            }
+        }
+        for el in &candidates {
+            let ptr = Rc::as_ptr(el) as usize;
+            if self.hover_overrides.contains_key(&ptr) {
+                elements.insert(ptr, el.clone());
+            }
+        }
+        self.hover_elements = elements;
+
+        self.rebuild_style_overrides();
+        self.dirty = true;
+
+        for (element, prop, value) in additions {
+            self.maybe_start_transition_for_element(&element, &prop, &value);
+        }
+
+        if !removals.is_empty() {
+            // Lay out once against the non-hovered style to find the value the
+            // transition should run back to.
+            self.layout = layout_document(&self.dom.document, &self.stylesheets, &self.ctx);
+            for (ptr, element, prop, old_value) in removals {
+                let Some(box_ref) = find_box_by_element(&self.layout, &element) else {
+                    continue;
+                };
+                let Some(base_value) = css::style_property_value(&box_ref.style, &prop) else {
+                    continue;
+                };
+                if base_value == old_value {
+                    continue;
+                }
+                if let Some(transition) = box_ref
+                    .style
+                    .transitions
+                    .iter()
+                    .find(|t| t.property == prop || t.property == "all")
+                    .cloned()
+                {
+                    self.transitions.start_transition(
+                        &ptr.to_string(),
+                        &transition,
+                        old_value,
+                        base_value,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Declarations from rules whose selector needs `:hover`, evaluated with
+    /// the given set of hovered elements.
+    fn hover_declarations(
+        &self,
+        element: &html::Handle,
+        hovered: &HashSet<usize>,
+    ) -> Vec<(String, String)> {
+        let (siblings, index) = sibling_context(element);
+        let env = parser::MediaEnv::new(self.ctx.viewport_width, self.ctx.viewport_height);
+        let mut matched: Vec<(u32, &parser::StyleRule)> = Vec::new();
+        for sheet in &self.stylesheets {
+            for rule in &sheet.rules {
+                if rule.pseudo.is_some() {
+                    continue;
+                }
+                if let Some(ref media) = rule.media {
+                    if !parser::media_matches(media, &env) {
+                        continue;
+                    }
+                }
+                for sel in &rule.selectors {
+                    if !selector_mentions_hover(sel) {
+                        continue;
+                    }
+                    if selector_matches_hover(sel, element, &siblings, index, hovered) {
+                        matched.push((css::selector_specificity(sel), rule));
+                        break;
+                    }
+                }
+            }
+        }
+        // Lowest specificity first so the strongest rule wins.
+        matched.sort_by_key(|(specificity, _)| *specificity);
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (_, rule) in matched {
+            for decl in &rule.declarations {
+                if decl.property.starts_with("--") {
+                    continue;
+                }
+                let value = css::declaration_to_string(&decl.value);
+                if let Some(existing) = out.iter_mut().find(|(p, _)| p == &decl.property) {
+                    existing.1 = value;
+                } else {
+                    out.push((decl.property.clone(), value));
+                }
+            }
+        }
+        out
     }
 
     /// Collect declarations from pseudo-class rules that match `element`.
@@ -1088,28 +1435,39 @@ impl App {
             None => (Vec::new(), 0),
         };
 
-        let mut out: Vec<(String, String)> = Vec::new();
+        let env = parser::MediaEnv::new(self.ctx.viewport_width, self.ctx.viewport_height);
+        let mut matched: Vec<(u32, &parser::StyleRule)> = Vec::new();
         for sheet in &self.stylesheets {
             for rule in &sheet.rules {
                 if rule.pseudo.is_some() {
                     continue;
                 }
-                let mut matches = false;
+                if let Some(ref media) = rule.media {
+                    if !parser::media_matches(media, &env) {
+                        continue;
+                    }
+                }
                 for sel in &rule.selectors {
                     if selector_matches_pseudo(sel, element, &siblings, index, pseudo) {
-                        matches = true;
+                        matched.push((css::selector_specificity(sel), rule));
                         break;
                     }
                 }
-                if matches {
-                    for decl in &rule.declarations {
-                        let val = css::declaration_to_string(&decl.value);
-                        if let Some(existing) = out.iter_mut().find(|(p, _)| p == &decl.property) {
-                            existing.1 = val;
-                        } else {
-                            out.push((decl.property.clone(), val));
-                        }
-                    }
+            }
+        }
+        // Weakest rules first, so the most specific declaration wins.
+        matched.sort_by_key(|(specificity, _)| *specificity);
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (_, rule) in matched {
+            for decl in &rule.declarations {
+                if decl.property.starts_with("--") {
+                    continue;
+                }
+                let value = css::declaration_to_string(&decl.value);
+                if let Some(existing) = out.iter_mut().find(|(p, _)| p == &decl.property) {
+                    existing.1 = value;
+                } else {
+                    out.push((decl.property.clone(), value));
                 }
             }
         }
@@ -1172,6 +1530,18 @@ impl App {
             return;
         };
         let element = target.element.clone();
+
+        // Clicking a <select> (or anything inside it) cycles to the next option,
+        // which is how a no-JavaScript select control behaves.
+        let mut cursor = Some(element.clone());
+        while let Some(current) = cursor {
+            if html::tag_name(&current).as_deref() == Some("select") {
+                self.cycle_select(&current);
+                self.dispatch_event("change", &current);
+                return;
+            }
+            cursor = html::element_parent_handle(&current);
+        }
 
         // Clicking a <video> toggles playback (mpv-backed when available).
         if html::tag_name(&element).as_deref() == Some("video") {
@@ -1427,6 +1797,120 @@ fn max_bottom(root: &LayoutBox) -> f32 {
         m = m.max(max_bottom(child));
     }
     m
+}
+
+/// Element siblings of `element` plus its index among them.
+fn sibling_context(element: &html::Handle) -> (Vec<html::Handle>, usize) {
+    match html::element_parent_handle(element) {
+        Some(parent) => {
+            let siblings: Vec<html::Handle> = html::children(&parent)
+                .into_iter()
+                .filter(html::is_element)
+                .collect();
+            let index = siblings
+                .iter()
+                .position(|sibling| Rc::ptr_eq(sibling, element))
+                .unwrap_or(0);
+            (siblings, index)
+        }
+        None => (vec![element.clone()], 0),
+    }
+}
+
+/// Does this selector require a `:hover` state anywhere?
+fn selector_mentions_hover(selector: &sdl2htmlmaniac::css::parser::Selector) -> bool {
+    use sdl2htmlmaniac::css::parser::{Selector, SimpleSelector};
+    match selector {
+        Selector::Compound(parts) => parts.iter().any(|part| {
+            matches!(part, SimpleSelector::PseudoClass(name) if name.eq_ignore_ascii_case("hover"))
+        }),
+        Selector::Descendant(a, b)
+        | Selector::Child(a, b)
+        | Selector::AdjacentSibling(a, b)
+        | Selector::GeneralSibling(a, b)
+        | Selector::Not(a, b) => selector_mentions_hover(a) || selector_mentions_hover(b),
+        Selector::FirstChild(inner) | Selector::LastChild(inner) => selector_mentions_hover(inner),
+        Selector::NthChild(inner, _) => selector_mentions_hover(inner),
+        _ => false,
+    }
+}
+
+/// Match a selector while treating `:hover` as true for the elements in
+/// `hovered` (the pointer's element and its ancestors).
+fn selector_matches_hover(
+    selector: &sdl2htmlmaniac::css::parser::Selector,
+    element: &html::Handle,
+    siblings: &[html::Handle],
+    index: usize,
+    hovered: &HashSet<usize>,
+) -> bool {
+    use sdl2htmlmaniac::css::parser::{Selector, SimpleSelector};
+    match selector {
+        Selector::Compound(parts) => parts.iter().all(|part| match part {
+            SimpleSelector::PseudoClass(name) if name.eq_ignore_ascii_case("hover") => {
+                hovered.contains(&(Rc::as_ptr(element) as usize))
+            }
+            SimpleSelector::PseudoClass(_) => false,
+            other => simple_matches(other, element, siblings, index),
+        }),
+        Selector::Descendant(ancestor, target) => {
+            if !selector_matches_hover(target, element, siblings, index, hovered) {
+                return false;
+            }
+            let mut current = html::element_parent_handle(element);
+            while let Some(parent) = current {
+                let (parent_siblings, parent_index) = sibling_context(&parent);
+                if selector_matches_hover(
+                    ancestor,
+                    &parent,
+                    &parent_siblings,
+                    parent_index,
+                    hovered,
+                ) {
+                    return true;
+                }
+                current = html::element_parent_handle(&parent);
+            }
+            false
+        }
+        Selector::Child(parent_sel, child_sel) => {
+            if !selector_matches_hover(child_sel, element, siblings, index, hovered) {
+                return false;
+            }
+            match html::element_parent_handle(element) {
+                Some(parent) => {
+                    let (parent_siblings, parent_index) = sibling_context(&parent);
+                    selector_matches_hover(
+                        parent_sel,
+                        &parent,
+                        &parent_siblings,
+                        parent_index,
+                        hovered,
+                    )
+                }
+                None => false,
+            }
+        }
+        Selector::AdjacentSibling(prev_sel, target) => {
+            if !selector_matches_hover(target, element, siblings, index, hovered) {
+                return false;
+            }
+            if index == 0 || index > siblings.len() {
+                return false;
+            }
+            let previous = &siblings[index - 1];
+            selector_matches_hover(prev_sel, previous, siblings, index - 1, hovered)
+        }
+        Selector::GeneralSibling(prev_sel, target) => {
+            if !selector_matches_hover(target, element, siblings, index, hovered) {
+                return false;
+            }
+            (0..index.min(siblings.len())).any(|i| {
+                selector_matches_hover(prev_sel, &siblings[i], siblings, i, hovered)
+            })
+        }
+        other => selector_matches_base(other, element, siblings, index),
+    }
 }
 
 /// Check if a selector matches an element in a pseudo-state context.

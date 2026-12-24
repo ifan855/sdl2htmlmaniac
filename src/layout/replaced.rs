@@ -146,14 +146,59 @@ pub(crate) fn replaced_content(
                 placeholder: false,
             })
         }
-        "canvas" | "iframe" | "embed" | "object" => {
+        "audio" => {
+            // Non-JS audio: a compact control strip showing the clip name.
+            let label = html::get_attribute(element, "src")
+                .or_else(|| {
+                    html::children(element)
+                        .into_iter()
+                        .find(|c| html::tag_name(c).as_deref() == Some("source"))
+                        .and_then(|c| html::get_attribute(&c, "src"))
+                })
+                .map(|src| {
+                    let name = src.rsplit('/').next().unwrap_or(src.as_str()).to_string();
+                    format!("\u{266A} {}", name)
+                })
+                .unwrap_or_else(|| "\u{266A} audio".to_string());
+            let (w, h) = attr_size(element).unwrap_or((300.0, 32.0));
+            let image = DecodedImage::solid(
+                w.max(1.0) as u32,
+                h.max(1.0) as u32,
+                Color::rgb(238, 238, 238),
+            );
+            Some(ReplacedContent {
+                intrinsic: Some((w, h)),
+                image: Some(Rc::new(image)),
+                text: Some(label),
+                placeholder: false,
+            })
+        }
+        "iframe" | "embed" | "object" => {
+            // No nesting navigation: show the requested URL in a framed box.
+            let label = html::get_attribute(element, "src")
+                .or_else(|| html::get_attribute(element, "data"))
+                .unwrap_or_else(|| tag.clone());
+            let intrinsic = attr_size(element).unwrap_or((300.0, 150.0));
+            let image = DecodedImage::solid(
+                intrinsic.0.max(1.0) as u32,
+                intrinsic.1.max(1.0) as u32,
+                Color::rgb(248, 248, 248),
+            );
+            Some(ReplacedContent {
+                intrinsic: Some(intrinsic),
+                image: Some(Rc::new(image)),
+                text: Some(label),
+                placeholder: false,
+            })
+        }
+        "canvas" => {
             let intrinsic = attr_size(element).unwrap_or((300.0, 150.0));
             let (w, h) = (intrinsic.0.max(1.0) as u32, intrinsic.1.max(1.0) as u32);
-            let image = if tag == "canvas" {
-                Some(Rc::new(DecodedImage::solid(w, h, Color::rgb(255, 255, 255))))
-            } else {
-                Some(Rc::new(DecodedImage::solid(w, h, Color::rgb(240, 240, 240))))
-            };
+            let image = Some(Rc::new(DecodedImage::solid(
+                w,
+                h,
+                Color::rgb(255, 255, 255),
+            )));
             Some(ReplacedContent {
                 intrinsic: Some(intrinsic),
                 image,

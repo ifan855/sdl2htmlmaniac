@@ -98,10 +98,20 @@ pub(crate) fn layout_inline_flow(
     abspos_containing: PixelRect,
 ) -> (Vec<LayoutBox>, f32) {
     let font_px = parent_font_px(parent_style, ctx, content_rect.width());
+    // Multi-column containers: children are laid out at column width and then
+    // distributed into columns once their heights are known.
+    let multicol = super::multicol_columns(parent_style, content_rect, ctx, parent_font_px(parent_style, ctx, content_rect.width()));
+    let layout_rect = match &multicol {
+        Some(m) => PixelRect::new(
+            content_rect.origin,
+            PixelSize::new(m.width, content_rect.size.height),
+        ),
+        None => content_rect,
+    };
     let mut flow = Flow {
         ctx,
         stylesheets,
-        content_rect,
+        content_rect: layout_rect,
         parent_style,
         parent_vars,
         abspos_containing,
@@ -120,7 +130,10 @@ pub(crate) fn layout_inline_flow(
     process_children(&html::children(element), &mut flow);
     place_pseudo(element, "after", &mut flow);
     flush_line(&mut flow);
-    (flow.boxes, flow.y)
+    match multicol {
+        Some(m) => super::columnize(flow.boxes, content_rect, flow.y, &m),
+        None => (flow.boxes, flow.y),
+    }
 }
 
 /// The element's element-siblings plus its index among them.
@@ -219,8 +232,7 @@ fn place_pseudo(element: &Handle, pseudo: &str, flow: &mut Flow) {
         return;
     }
     flush_line(flow);
-    b.rect.origin.x = flow.content_rect.origin.x;
-    b.rect.origin.y = flow.y;
+    super::move_box_to(&mut b, flow.content_rect.origin.x, flow.y);
     flow.y = b.rect.max_y();
     flow.boxes.push(b);
 }
@@ -317,9 +329,25 @@ fn flush_line(flow: &mut Flow) {
                 flow.boxes.push(b);
             }
             Piece::Box(mut b) => {
-                b.rect.origin.x = x;
-                // Align the bottom of inline boxes near the text baseline.
-                b.rect.origin.y = flow.y + (flow.line_height - b.rect.height()).max(0.0) * 0.8;
+                // The box (and everything inside it) was built at the line's
+                // left edge; move the whole subtree to where it actually sits.
+                // Pure inline boxes align their text baseline with the line's
+                // baseline, so differently sized inline text (links, `small`,
+                // `code`, …) sits on the same baseline as its neighbours.
+                let line_half = ((flow.line_height - font_px * 1.2) / 2.0).max(0.0);
+                let mut y = flow.y + line_half;
+                if b.style.display == Display::Inline {
+                    let box_font = b.font_px(flow.ctx);
+                    let box_w = b.rect.width();
+                    let pad_t = resolve(
+                        b.style.padding.top.clone(), box_font, flow.ctx, box_w,
+                    );
+                    let bor_t = resolve(
+                        b.style.border_width.top.clone(), box_font, flow.ctx, box_w,
+                    );
+                    y = flow.y + line_half + 1.1 * (font_px - box_font) - pad_t - bor_t;
+                }
+                super::move_box_to(&mut b, x, y);
                 flow.boxes.push(b);
             }
         }
@@ -491,8 +519,7 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                     } else {
                         flow.content_rect.max_x() - right_now - margin_r - b.rect.width()
                     };
-                    b.rect.origin.x = x;
-                    b.rect.origin.y = top;
+                    super::move_box_to(&mut b, x, top);
                     let bottom = top + b.rect.height() + margin_b;
                     let width = b.rect.width() + margin_l + margin_r;
                     flow.floats.push(FloatBox {
