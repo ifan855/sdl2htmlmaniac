@@ -1420,6 +1420,8 @@ fn layout_grid_container(
                 grid_mark(&mut used, row, col, rs, cs, num_columns);
             }
             (None, row_hint) => {
+                // A span wider than the grid must not make the scan loop forever.
+                let cs = cs.min(num_columns).max(1);
                 let mut row = row_hint.or(if dense { None } else { Some(cursor_row) }).unwrap_or(0);
                 let mut col = if dense || row_hint.is_none() { 0 } else { cursor_col };
                 if row_hint.is_some() && !dense && col >= num_columns {

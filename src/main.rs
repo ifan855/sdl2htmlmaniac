@@ -139,7 +139,7 @@ fn main() -> Result<()> {
                     repeat,
                     ..
                 } => {
-                    let shift = keymod.intersects(Mod::LSHIFT | Mod::RSHIFT);
+                    let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
                     app.handle_key_down(keycode, shift, repeat);
                 }
                 Event::TextInput { text, .. } => {
