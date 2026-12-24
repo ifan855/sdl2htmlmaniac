@@ -3007,6 +3007,7 @@ pub fn style_property_value(style: &ComputedStyle, property: &str) -> Option<Str
             Some(ratio) if ratio > 0.0 => ratio.to_string(),
             _ => "auto".to_string(),
         },
+        "transform" => style.transform.to_css_string(),
         "object-fit" => style.object_fit.clone(),
         "object-position" => style.object_position.clone(),
         "box-shadow" => style.box_shadow.clone().unwrap_or_else(|| "none".to_string()),
@@ -3131,6 +3132,9 @@ pub fn computed_style_to_map(style: &ComputedStyle) -> HashMap<String, String> {
         "opacity",
         "overflow",
         "z-index",
+        "transform",
+        "box-shadow",
+        "border-radius",
     ];
     let mut map = HashMap::new();
     for prop in properties {
