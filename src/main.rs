@@ -124,6 +124,13 @@ fn main() -> Result<()> {
                     app.ctx.viewport_height = h as f32;
                     app.dirty = true;
                 }
+                Event::Window {
+                    win_event: WindowEvent::Leave,
+                    ..
+                } => {
+                    // Pointer left the window: nothing is hovered any more.
+                    app.clear_hover();
+                }
                 Event::MouseButtonDown { mouse_btn, x, y, .. } => {
                     app.handle_mouse_down(mouse_btn, x, y);
                 }
@@ -1154,6 +1161,13 @@ impl App {
             .map(|b| b.style.cursor.clone())
             .unwrap_or_else(|| "default".to_string());
         self.set_hover_chain(target);
+    }
+
+    /// Drop all hover state (the pointer left the window).
+    fn clear_hover(&mut self) {
+        self.last_pointer = None;
+        self.cursor_name = "default".to_string();
+        self.set_hover_chain(None);
     }
 
     /// Re-evaluate the hover chain at the last known pointer position.
