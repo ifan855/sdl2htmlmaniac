@@ -2853,7 +2853,7 @@ pub fn find_all_matches(document: &Handle, selector_str: &str) -> Vec<Handle> {
 /// Calculate selector specificity as a 32-bit integer.
 /// Format: (essential, IDs, classes/attributes/pseudo-classes, types/pseudo-elements)
 /// We pack: essential << 24 | ids << 16 | classes << 8 | types
-fn selector_specificity(selector: &Selector) -> u32 {
+pub fn selector_specificity(selector: &Selector) -> u32 {
     match selector {
         Selector::Compound(simples) => simples.iter().map(simple_specificity).sum(),
         Selector::Universal => 0,

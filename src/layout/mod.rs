@@ -630,8 +630,9 @@ pub(crate) fn columnize(
             column_start = rel_top;
             column_bottom = 0.0;
         }
-        child.rect.origin.x = content.origin.x + col as f32 * (multicol.width + multicol.gap);
-        child.rect.origin.y = content.origin.y + (rel_top - column_start);
+        let new_x = content.origin.x + col as f32 * (multicol.width + multicol.gap);
+        let new_y = content.origin.y + (rel_top - column_start);
+        move_box_to(child, new_x, new_y);
         column_bottom = column_bottom.max(rel_bottom - column_start);
     }
     tallest = tallest.max(column_bottom);
@@ -700,7 +701,21 @@ pub(crate) fn layout_element_box(
         ctx.viewport_height,
         rect.width().max(1.0),
     );
-    let available_w = rect.width();
+    // An absolutely positioned box with `width: auto` shrinks to fit its
+    // containing block. Without this it would lay its text out in zero width
+    // (one word per line) and paint outside itself.
+    let abs_auto_width = matches!(style.position, Position::Absolute | Position::Fixed)
+        && matches!(style.width, Length::Auto | Length::None)
+        && rect.width() <= 0.0;
+    let available_w = if abs_auto_width {
+        if style.position == Position::Fixed {
+            ctx.viewport_width.max(1.0)
+        } else {
+            abspos_containing.width().max(1.0)
+        }
+    } else {
+        rect.width()
+    };
     let pad_l = resolve(style.padding.left.clone(), font_px, ctx, available_w);
     let pad_r = resolve(style.padding.right.clone(), font_px, ctx, available_w);
     let pad_t = resolve(style.padding.top.clone(), font_px, ctx, available_w);
@@ -803,12 +818,15 @@ pub(crate) fn layout_element_box(
     }
 
     let mut content = b.content_rect(ctx);
-    let shrink_to_fit = inline_available_width.is_some()
-        && style.display.is_inline_level()
-        && matches!(style.width, Length::Auto | Length::None)
-        && b.rect.width() <= 0.0;
-    if shrink_to_fit {
-        content.size.width = inline_available_width.unwrap().max(1.0);
+    let shrink_to_fit = abs_auto_width
+        || (inline_available_width.is_some()
+            && style.display.is_inline_level()
+            && matches!(style.width, Length::Auto | Length::None)
+            && b.rect.width() <= 0.0);
+    if let Some(available) = inline_available_width {
+        if shrink_to_fit {
+            content.size.width = available.max(1.0);
+        }
     }
     b.children = layout_children(
         element, content, ctx, stylesheets, &b.style, &b.variables, child_abspos,
@@ -825,24 +843,28 @@ pub(crate) fn layout_element_box(
         let inner_bottom = bottom.max(content.origin.y + text_h);
         let pad_b = resolve(style.padding.bottom.clone(), font_px, ctx, rect.width());
         let bor_b = resolve(style.border_width.bottom.clone(), font_px, ctx, rect.width());
+        // `rect` is the border box everywhere in this layout, so the auto
+        // height is the distance from the border-box top to the content
+        // bottom plus the bottom padding/border. (Subtracting the paddings
+        // again here used to make every padded box too short, which made
+        // following content overlap it.)
         let border_h = (inner_bottom + pad_b + bor_b - b.rect.origin.y).max(0.0);
-        b.rect.size.height = match style.box_sizing {
-            BoxSizing::ContentBox => {
-                let pad_t = resolve(style.padding.top.clone(), font_px, ctx, rect.width());
-                let bor_t = resolve(style.border_width.top.clone(), font_px, ctx, rect.width());
-                (border_h - pad_t - pad_b - bor_t - bor_b).max(0.0)
-            }
-            BoxSizing::BorderBox => border_h,
-        };
+        b.rect.size.height = border_h;
     }
 
-    // Clamp height by min/max height.
+    // Clamp height by min/max height. `rect` is the border box, so a
+    // content-box limit has to grow by the box's padding and border.
     let mut h = b.rect.height();
+    let height_extra = box_sizing_h;
     if !matches!(style.max_height, Length::None) {
-        h = h.min(resolve(style.max_height.clone(), font_px, ctx, b.rect.width()));
+        h = h.min(
+            resolve(style.max_height.clone(), font_px, ctx, b.rect.width()) + height_extra,
+        );
     }
     if !matches!(style.min_height, Length::Auto | Length::None) {
-        h = h.max(resolve(style.min_height.clone(), font_px, ctx, b.rect.width()));
+        h = h.max(
+            resolve(style.min_height.clone(), font_px, ctx, b.rect.width()) + height_extra,
+        );
     }
     b.rect.size.height = h.max(0.0);
 
@@ -910,6 +932,41 @@ fn padding_box(b: &LayoutBox, ctx: &LayoutContext) -> PixelRect {
     )
 }
 
+/// Move a box and everything inside it.
+///
+/// Absolute/fixed descendants are anchored to the nearest *positioned*
+/// ancestor, so they only travel with this box when this box is itself
+/// positioned (i.e. it is their containing block).
+pub(crate) fn translate_box(b: &mut LayoutBox, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    b.rect.origin.x += dx;
+    b.rect.origin.y += dy;
+    if let Some(ref mut sticky) = b.sticky_container {
+        sticky.origin.x += dx;
+        sticky.origin.y += dy;
+    }
+    let is_containing_block = !matches!(b.style.position, Position::Static);
+    for child in b.children.iter_mut() {
+        // `fixed` always resolves against the viewport.
+        if child.style.position == Position::Fixed {
+            continue;
+        }
+        if !is_containing_block && child.style.position == Position::Absolute {
+            continue;
+        }
+        translate_box(child, dx, dy);
+    }
+}
+
+/// Move just this box (no descendants) to a new origin.
+pub(crate) fn move_box_to(b: &mut LayoutBox, x: f32, y: f32) {
+    let dx = x - b.rect.origin.x;
+    let dy = y - b.rect.origin.y;
+    translate_box(b, dx, dy);
+}
+
 /// Apply `position: relative` / `absolute` / `fixed` / `sticky` offsets.
 fn apply_positioning(b: &mut LayoutBox, containing: PixelRect, ctx: &LayoutContext) {
     // `sticky` keeps its static position and is clamped at paint time.
@@ -939,27 +996,34 @@ fn apply_positioning(b: &mut LayoutBox, containing: PixelRect, ctx: &LayoutConte
     let bottom = if matches!(b.style.bottom, Length::Auto) { None } else { Some(resolve(b.style.bottom.clone(), f, ctx, ch)) };
 
     if is_abs {
+        let mut x = b.rect.origin.x;
+        let mut y = b.rect.origin.y;
         if let Some(l) = left {
-            b.rect.origin.x = containing.origin.x + l;
+            x = containing.origin.x + l;
         } else if let Some(r) = right {
-            b.rect.origin.x = containing.max_x() - r - b.rect.width();
+            x = containing.max_x() - r - b.rect.width();
         }
         if let Some(t) = top {
-            b.rect.origin.y = containing.origin.y + t;
+            y = containing.origin.y + t;
         } else if let Some(bo) = bottom {
-            b.rect.origin.y = containing.max_y() - bo - b.rect.height();
+            y = containing.max_y() - bo - b.rect.height();
         }
+        move_box_to(b, x, y);
     } else {
+        let mut dx = 0.0;
+        let mut dy = 0.0;
         if let Some(l) = left {
-            b.rect.origin.x += l;
+            dx = l;
         } else if let Some(r) = right {
-            b.rect.origin.x -= r;
+            dx = -r;
         }
         if let Some(t) = top {
-            b.rect.origin.y += t;
+            dy = t;
         } else if let Some(bo) = bottom {
-            b.rect.origin.y -= bo;
+            dy = -bo;
         }
+        // `position: relative` moves the whole subtree with the box.
+        translate_box(b, dx, dy);
     }
 }
 
@@ -1360,7 +1424,16 @@ fn layout_flex_container(
                     .iter()
                     .map(|c| c.rect.max_y())
                     .fold(rect.origin.y, f32::max);
-                let from_children = children_bottom - rect.origin.y;
+                // `rect` is the border box, so the bottom padding and border
+                // have to be added to the children's extent.
+                let font_px = layout_box.font_px(ctx);
+                let pad_b = resolve(
+                    layout_box.style.padding.bottom.clone(), font_px, ctx, rect.width(),
+                );
+                let bor_b = resolve(
+                    layout_box.style.border_width.bottom.clone(), font_px, ctx, rect.width(),
+                );
+                let from_children = children_bottom - rect.origin.y + pad_b + bor_b;
                 if from_children > layout_box.rect.height() {
                     layout_box.rect.size.height = from_children;
                 }

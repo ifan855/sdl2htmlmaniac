@@ -272,6 +272,9 @@ fn render_box(
 ) {
     let style = &layout_box.style;
     if layout_box.anonymous {
+        if style.visibility == Visibility::Hidden {
+            return;
+        }
         if let Some(ref text) = layout_box.text_run {
             let rect = layout_box.rect;
             let x = rect.origin.x + ox;
@@ -548,10 +551,12 @@ fn render_box_flat(
         );
     }
 
-    // Direct text of flex/grid containers, and anonymous inline text runs.
-    if layout_box.text_run.is_none() {
+    // Fallback for boxes whose text never became an anonymous inline run.
+    // Only paint it when the box has no children at all, otherwise the text
+    // belongs to those children and would be drawn twice (over itself).
+    if layout_box.text_run.is_none() && layout_box.children.is_empty() {
         let text = html::direct_text(&layout_box.element);
-        if !text.trim().is_empty() && !layout_box.children.iter().any(|c| c.anonymous) {
+        if !text.trim().is_empty() {
             draw_text_run(
                 canvas, textures, fonts, &text, style,
                 layout_box.content_rect(ctx).width(),
@@ -1381,11 +1386,19 @@ fn draw_text_run(
     };
     let color = apply_opacity(style.color, opacity);
     let sdl_color = color.to_sdl2_color();
+    // When the line box is taller than the glyphs (e.g. `line-height: 1.7`),
+    // centre the single line in it instead of hugging the top edge.
+    let line_shaped = box_height > font_size_px && box_height <= font_size_px * 3.0;
+    let half_leading = if lines.len() == 1 && line_shaped {
+        ((box_height - font_size_px * 1.2) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
     for (i, line) in lines.iter().enumerate() {
         if line.is_empty() {
             continue;
         }
-        let line_y = y + i as f32 * line_height;
+        let line_y = y + half_leading + i as f32 * line_height;
         if let Some(surface) = font::render_text_surface(
             font_face, line, font_size_px, color, letter_spacing, word_spacing,
         ) {

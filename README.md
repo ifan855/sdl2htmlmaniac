@@ -106,6 +106,9 @@ The suite covers CSS value parsing (colors, lengths, times, easings, transforms)
 - `opacity` and `transform` composite the element's subtree through an offscreen texture when the renderer supports render targets; otherwise they fall back to per-paint alpha.
 - Multi-column containers balance columns at block granularity (boxes are not fragmented mid-line).
 - `@container` queries are evaluated against the viewport, not the container's inline size.
+- `:hover` applies to the pointer's element and all of its ancestors (so a card stays hovered while a child is under the pointer), and rules such as `.card:hover .title` restyle descendants.
+- Transitions interpolate colours, lengths, numbers and `transform`/`filter` function lists (including `none` as the identity); other values still swap at the midpoint.
+- Inline boxes align their text baseline with the line box, and single-line text is centred inside a taller line box (`line-height` half-leading).
 - Event model is simplified (no capture/bubble phases, no full pointer event spec).
 - Windows and macOS support still needs validation.
 
