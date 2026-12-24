@@ -567,6 +567,77 @@ fn layout_children(
     }
 }
 
+/// Resolved multi-column configuration for a block container.
+pub(crate) struct Multicol {
+    pub count: usize,
+    pub width: f32,
+    pub gap: f32,
+}
+
+/// Resolve `column-count` / `column-width` / `column-gap` for a container.
+/// Returns `None` when the element is not a multicol container.
+pub(crate) fn multicol_columns(
+    style: &ComputedStyle,
+    content: PixelRect,
+    ctx: &LayoutContext,
+    font_px: f32,
+) -> Option<Multicol> {
+    let available = content.width().max(1.0);
+    let gap = match resolve(style.grid_column_gap.clone(), font_px, ctx, available) {
+        g if g > 0.0 => g,
+        _ => 16.0,
+    };
+    let requested_w = match &style.column_width {
+        Length::Auto | Length::None => 0.0,
+        length => resolve(length.clone(), font_px, ctx, available),
+    };
+    let mut count = style.column_count;
+    if count == 0 && requested_w > 0.0 {
+        count = (((available + gap) / (requested_w + gap)).floor() as usize).max(1);
+    }
+    if count < 2 {
+        return None;
+    }
+    let count = count.max(1).min(12);
+    let width = if requested_w > 0.0 && style.column_count == 0 {
+        requested_w.min(available)
+    } else {
+        ((available - gap * (count as f32 - 1.0)) / count as f32).max(1.0)
+    };
+    Some(Multicol { count, width, gap })
+}
+
+/// Distribute already laid out boxes (laid out at column width) into columns.
+/// Returns the new boxes plus the bottom edge of the tallest column.
+pub(crate) fn columnize(
+    mut boxes: Vec<LayoutBox>,
+    content: PixelRect,
+    bottom: f32,
+    multicol: &Multicol,
+) -> (Vec<LayoutBox>, f32) {
+    let total = (bottom - content.origin.y).max(0.0);
+    let target = (total / multicol.count as f32).max(1.0);
+    let mut col = 0usize;
+    let mut column_start = 0.0f32;
+    let mut column_bottom = 0.0f32;
+    let mut tallest = 0.0f32;
+    for child in boxes.iter_mut() {
+        let rel_top = (child.rect.origin.y - content.origin.y).max(0.0);
+        let rel_bottom = rel_top + child.rect.height();
+        if col + 1 < multicol.count && rel_top > column_start && rel_top - column_start >= target {
+            tallest = tallest.max(column_bottom);
+            col += 1;
+            column_start = rel_top;
+            column_bottom = 0.0;
+        }
+        child.rect.origin.x = content.origin.x + col as f32 * (multicol.width + multicol.gap);
+        child.rect.origin.y = content.origin.y + (rel_top - column_start);
+        column_bottom = column_bottom.max(rel_bottom - column_start);
+    }
+    tallest = tallest.max(column_bottom);
+    (boxes, content.origin.y + tallest)
+}
+
 /// Direct text of flex/grid containers becomes an anonymous item at the top
 /// of the content area (the renderer draws it from `text_run`).
 fn flex_or_grid_direct_text(

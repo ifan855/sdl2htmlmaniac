@@ -297,6 +297,8 @@ pub enum SimpleSelector {
     Is(Vec<Vec<SimpleSelector>>),
     /// :where(...) — same as :is(), but contributes zero specificity
     Where(Vec<Vec<SimpleSelector>>),
+    /// :has(selector) — matches when a descendant matches the inner selector
+    Has(Vec<Selector>),
     PseudoClass(String),
 }
 
@@ -975,10 +977,20 @@ fn parse_compound_selector(s: &str) -> Option<Vec<SimpleSelector>> {
                             }
                         }
                         "has" => {
-                            // Relational selector: treated as a no-op match so a
-                            // rule using :has() degrades gracefully instead of
-                            // poisoning the whole rule.
-                            selectors.push(SimpleSelector::PseudoClass("has".to_string()));
+                            let mut inners = Vec::new();
+                            for part in split_top_level(&arg, ',') {
+                                let part = part.trim();
+                                if part.is_empty() || part.starts_with('>') {
+                                    continue;
+                                }
+                                if let Some(inner) = parse_selector(part) {
+                                    inners.push(inner);
+                                }
+                            }
+                            if inners.is_empty() {
+                                return None;
+                            }
+                            selectors.push(SimpleSelector::Has(inners));
                         }
                         "nth-child" => {
                             selectors.push(SimpleSelector::NthChild(parse_nth(&arg)?));

@@ -480,6 +480,36 @@ pub struct ComputedStyle {
     pub object_fit: String,
     pub border_collapse: String,
     pub content: Option<String>,
+    /// `filter` function list (raw text), empty when `none`.
+    pub filter: String,
+    /// `backdrop-filter` function list (raw text).
+    pub backdrop_filter: String,
+    /// `clip-path` (raw text), empty when `none`.
+    pub clip_path: String,
+    /// `mask-image` (raw text).
+    pub mask_image: String,
+    /// `mix-blend-mode` keyword.
+    pub mix_blend_mode: String,
+    /// `text-decoration-color`; `None` means "currentColor".
+    pub text_decoration_color: Option<Color>,
+    /// `text-decoration-style`: solid, dashed, dotted, double, wavy.
+    pub text_decoration_style: String,
+    /// `text-decoration-thickness`; `Auto` means "from the font".
+    pub text_decoration_thickness: Length,
+    /// `text-underline-offset`.
+    pub text_underline_offset: Length,
+    /// `scrollbar-color` (`thumb track`, raw text).
+    pub scrollbar_color: String,
+    /// `scrollbar-width`: auto, thin, none.
+    pub scrollbar_width: String,
+    /// Multicolumn layout: column count (`0` = auto).
+    pub column_count: usize,
+    pub column_width: Length,
+    pub column_rule_width: Length,
+    pub column_rule_color: Color,
+    pub column_rule_style: String,
+    /// `column-fill`: balance, auto.
+    pub column_fill: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -634,6 +664,23 @@ impl Default for ComputedStyle {
             object_fit: "fill".to_string(),
             border_collapse: "separate".to_string(),
             content: None,
+            filter: String::new(),
+            backdrop_filter: String::new(),
+            clip_path: String::new(),
+            mask_image: String::new(),
+            mix_blend_mode: "normal".to_string(),
+            text_decoration_color: None,
+            text_decoration_style: "solid".to_string(),
+            text_decoration_thickness: Length::Auto,
+            text_underline_offset: Length::Px(0.0),
+            scrollbar_color: String::new(),
+            scrollbar_width: "auto".to_string(),
+            column_count: 0,
+            column_width: Length::Auto,
+            column_rule_width: Length::Px(0.0),
+            column_rule_color: Color::BLACK,
+            column_rule_style: "none".to_string(),
+            column_fill: "balance".to_string(),
         }
     }
 }
@@ -910,6 +957,12 @@ fn inherit_style(child: &mut ComputedStyle, parent: &ComputedStyle) {
     child.cursor = parent.cursor.clone();
     child.border_collapse = parent.border_collapse.clone();
     child.visibility = parent.visibility;
+    child.text_decoration_color = parent.text_decoration_color;
+    child.text_decoration_style = parent.text_decoration_style.clone();
+    child.text_decoration_thickness = parent.text_decoration_thickness.clone();
+    child.text_underline_offset = parent.text_underline_offset.clone();
+    child.scrollbar_color = parent.scrollbar_color.clone();
+    child.scrollbar_width = parent.scrollbar_width.clone();
 }
 
 pub fn declaration_to_string(value: &DeclarationValue) -> String {
@@ -1434,10 +1487,161 @@ fn apply_declaration(
                 style.line_height = Length::Em(n);
             }
         }
-        "text-decoration" => {
-            if let Some(s) = value.as_string() {
-                style.text_decoration = s.to_string();
+        "filter" => set_raw_or_none(&mut style.filter, value),
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
+            set_raw_or_none(&mut style.backdrop_filter, value)
+        }
+        "clip-path" => set_raw_or_none(&mut style.clip_path, value),
+        "mask-image" | "-webkit-mask-image" => set_raw_or_none(&mut style.mask_image, value),
+        "mask" => {
+            // `mask: <image> …` — keep only the image part.
+            let text = declaration_to_string(value);
+            if text.contains("url(") || text.contains("gradient(") {
+                style.mask_image = text;
             }
+        }
+        "mix-blend-mode" => {
+            if let Some(k) = keyword(value) {
+                style.mix_blend_mode = k;
+            }
+        }
+        "background-blend-mode" | "isolation" | "will-change" | "contain" => {}
+        "text-decoration-color" => {
+            style.text_decoration_color = value.as_color();
+        }
+        "text-decoration-style" => {
+            if let Some(k) = keyword(value) {
+                style.text_decoration_style = k;
+            }
+        }
+        "text-decoration-thickness" => {
+            style.text_decoration_thickness = value.as_length().unwrap_or(Length::Auto);
+        }
+        "text-underline-offset" | "text-underline-position" => {
+            style.text_underline_offset = value.as_length().unwrap_or(Length::Auto);
+        }
+        "scrollbar-color" => {
+            let text = declaration_to_string(value);
+            style.scrollbar_color = if text.trim().eq_ignore_ascii_case("auto") {
+                String::new()
+            } else {
+                text.trim().to_string()
+            };
+        }
+        "scrollbar-width" => {
+            if let Some(k) = keyword(value) {
+                style.scrollbar_width = k;
+            }
+        }
+        "column-count" => {
+            style.column_count = match value.as_number() {
+                Some(n) if n >= 1.0 => n as usize,
+                _ => 0,
+            };
+        }
+        "column-width" => {
+            style.column_width = value.as_length().unwrap_or(Length::Auto);
+        }
+        "columns" => {
+            // `columns: <width> || <count>`
+            if let DeclarationValue::List(items) = value {
+                for item in items {
+                    if let Some(n) = item.as_number() {
+                        if n >= 1.0 {
+                            style.column_count = n as usize;
+                        }
+                    } else if let Some(l) = item.as_length() {
+                        style.column_width = l;
+                    }
+                }
+            } else if let Some(l) = value.as_length() {
+                style.column_width = l;
+            } else if let Some(n) = value.as_number() {
+                if n >= 1.0 {
+                    style.column_count = n as usize;
+                }
+            }
+        }
+        "column-rule-width" => {
+            style.column_rule_width = value.as_length().unwrap_or(Length::Px(0.0));
+        }
+        "column-rule-style" => {
+            if let Some(k) = keyword(value) {
+                style.column_rule_style = k;
+            }
+        }
+        "column-rule-color" => {
+            if let Some(c) = value.as_color() {
+                style.column_rule_color = c;
+            }
+        }
+        "column-rule" => {
+            if let DeclarationValue::List(items) = value {
+                for item in items {
+                    if let Some(c) = item.as_color() {
+                        style.column_rule_color = c;
+                    } else if let Some(k) = keyword(item) {
+                        if BorderStyle::parse(&k).is_some() {
+                            style.column_rule_style = k;
+                        }
+                    } else if let Some(l) = item.as_length() {
+                        style.column_rule_width = l;
+                    }
+                }
+            } else {
+                let text = declaration_to_string(value);
+                for token in text.split_whitespace() {
+                    if let Some(c) = Color::parse(token) {
+                        style.column_rule_color = c;
+                    } else if BorderStyle::parse(token).is_some() {
+                        style.column_rule_style = token.to_string();
+                    } else if let Some(l) = Length::parse(token) {
+                        style.column_rule_width = l;
+                    }
+                }
+            }
+            if style.column_rule_width == Length::Px(0.0)
+                && style.column_rule_style != "none"
+            {
+                style.column_rule_width = Length::Px(1.0);
+            }
+        }
+        "column-fill" => {
+            if let Some(k) = keyword(value) {
+                style.column_fill = k;
+            }
+        }
+        "text-decoration" => {
+            // Shorthand: <line> <style> <color> <thickness> in any order.
+            let text = declaration_to_string(value);
+            let mut lines: Vec<String> = Vec::new();
+            for token in text.split_whitespace() {
+                let lower = token.to_lowercase();
+                match lower.as_str() {
+                    "underline" | "overline" | "line-through" | "blink" => lines.push(lower),
+                    "solid" | "double" | "dotted" | "dashed" | "wavy" => {
+                        style.text_decoration_style = lower;
+                    }
+                    "auto" => style.text_decoration_thickness = Length::Auto,
+                    "from-font" => style.text_decoration_thickness = Length::Auto,
+                    "none" => {}
+                    _ => {
+                        if let Some(length) = Length::parse(token) {
+                            match length {
+                                Length::Auto | Length::None => {}
+                                _ => style.text_decoration_thickness = length,
+                            }
+                        } else if let Some(color) = Color::parse(token) {
+                            style.text_decoration_color = Some(color);
+                        }
+                    }
+                }
+            }
+            style.text_decoration = if lines.is_empty() {
+                "none".to_string()
+            } else {
+                lines.join(" ")
+            };
         }
         "letter-spacing" => {
             if let Some(l) = value.as_length() {
@@ -1926,6 +2130,17 @@ fn parse_declaration_value_from_str(s: &str) -> DeclarationValue {
 /// are claimed by the length parser (they are valid lengths for width &
 /// friends), so they are unwrapped here for keyword properties such as
 /// `display: none` and `overflow: auto`.
+/// Store a raw value, or clear it when the declaration says `none`.
+fn set_raw_or_none(slot: &mut String, value: &DeclarationValue) {
+    let text = declaration_to_string(value);
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("none") {
+        slot.clear();
+    } else {
+        *slot = text.to_string();
+    }
+}
+
 fn keyword(value: &DeclarationValue) -> Option<String> {
     match value {
         DeclarationValue::String(s) | DeclarationValue::Identify(s) | DeclarationValue::Raw(s) => {
@@ -2454,7 +2669,41 @@ fn simple_selector_matches(
                 .iter()
                 .all(|s| simple_selector_matches(s, element, siblings, element_index))
         }),
+        SimpleSelector::Has(inners) => inners.iter().any(|inner| has_descendant_match(element, inner)),
         SimpleSelector::PseudoClass(name) => pseudo_class_matches(name, element),
+    }
+}
+
+/// Does any descendant of `root` match `selector`? Backs `:has()`.
+fn has_descendant_match(root: &Handle, selector: &Selector) -> bool {
+    fn walk(node: &Handle, selector: &Selector) -> bool {
+        let siblings = element_siblings(node);
+        let index = siblings
+            .iter()
+            .position(|sibling| std::rc::Rc::ptr_eq(sibling, node))
+            .unwrap_or(0);
+        if selector_matches(selector, node, &siblings, index) {
+            return true;
+        }
+        html::children(node)
+            .into_iter()
+            .filter(|child| html::is_element(child))
+            .any(|child| walk(&child, selector))
+    }
+    html::children(root)
+        .into_iter()
+        .filter(|child| html::is_element(child))
+        .any(|child| walk(&child, selector))
+}
+
+/// Element siblings of `element`, so nested selectors can use `:nth-child`.
+fn element_siblings(element: &Handle) -> Vec<Handle> {
+    match element_parent(element) {
+        Some(parent) => html::children(&parent)
+            .into_iter()
+            .filter(|child| html::is_element(child))
+            .collect(),
+        None => vec![element.clone()],
     }
 }
 
@@ -2656,6 +2905,11 @@ fn simple_specificity(selector: &SimpleSelector) -> u32 {
             .max()
             .unwrap_or(0),
         SimpleSelector::Where(_) => 0,
+        SimpleSelector::Has(inners) => inners
+            .iter()
+            .map(|inner| selector_specificity(inner))
+            .max()
+            .unwrap_or(0),
     }
 }
 
@@ -2803,6 +3057,38 @@ pub fn style_property_value(style: &ComputedStyle, property: &str) -> Option<Str
         "bottom" => style.bottom.to_string(),
         "left" => style.left.to_string(),
         "content" => style.content.clone().unwrap_or_else(|| "normal".to_string()),
+        "filter" => none_if_empty(&style.filter),
+        "backdrop-filter" => none_if_empty(&style.backdrop_filter),
+        "clip-path" => none_if_empty(&style.clip_path),
+        "mask-image" => none_if_empty(&style.mask_image),
+        "mix-blend-mode" => style.mix_blend_mode.clone(),
+        "text-decoration-color" => style
+            .text_decoration_color
+            .map(color_to_string)
+            .unwrap_or_else(|| "currentcolor".to_string()),
+        "text-decoration-style" => style.text_decoration_style.clone(),
+        "text-decoration-thickness" => style.text_decoration_thickness.to_string(),
+        "text-underline-offset" => style.text_underline_offset.to_string(),
+        "scrollbar-color" => {
+            if style.scrollbar_color.is_empty() {
+                "auto".to_string()
+            } else {
+                style.scrollbar_color.clone()
+            }
+        }
+        "scrollbar-width" => style.scrollbar_width.clone(),
+        "column-count" => {
+            if style.column_count == 0 {
+                "auto".to_string()
+            } else {
+                style.column_count.to_string()
+            }
+        }
+        "column-width" => style.column_width.to_string(),
+        "column-rule-width" => style.column_rule_width.to_string(),
+        "column-rule-style" => style.column_rule_style.clone(),
+        "column-rule-color" => color_to_string(style.column_rule_color),
+        "column-fill" => style.column_fill.clone(),
         _ => return None,
     };
     Some(out)
@@ -2860,6 +3146,14 @@ fn format_box_sides_str(sides: &BoxSides) -> String {
         "{} {} {} {}",
         sides.top, sides.right, sides.bottom, sides.left
     )
+}
+
+fn none_if_empty(value: &str) -> String {
+    if value.trim().is_empty() {
+        "none".to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 fn background_size_to_string(size: &BackgroundSize) -> String {

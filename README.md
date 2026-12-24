@@ -13,10 +13,14 @@ Linux is the primary development target. macOS and Windows code paths are presen
 - Auto heights from text content, with word wrapping.
 - `@keyframes` animations and transitions that run live on the rendered page.
 - SDL2 rendering for backgrounds, borders, and text (with `text-transform`, letter/word spacing, and `overflow` clipping).
+- CSS effects: `filter` (blur, brightness, contrast, grayscale, sepia, invert, saturate, hue-rotate, drop-shadow), `backdrop-filter`, `clip-path` (inset, circle, ellipse, polygon), raster `mask-image`, `mix-blend-mode`, and decorated text lines (`text-decoration-style`, `-color`, `-thickness`, `text-underline-offset`).
+- Multi-column layout: `column-count`, `column-width`, `column-gap`, `column-rule`, `column-fill`.
+- Relational selectors: `:has(...)` alongside `:is()`, `:where()` and `:not()`.
 - System font discovery and glyph rendering with `fontdue`; no online fonts.
 - A JSON-based IPC protocol and the `shm-cli` utility. Commands are applied to the live page.
 - Command-based event listeners: register a command that runs when an element receives an event — no JavaScript. The runtime emits mouse/pointer-style events (see below) and dispatches them by real CSS selector matching.
 - Minimal built-in UA defaults (heading sizes, paragraph margins, `b`/`strong`/`i`/`em`).
+- No-JavaScript form and media controls: checkbox/radio toggling, text inputs, `<select>` cycling through its options on click, and placeholder frames for `<audio>`, `<iframe>`, `<embed>` and `<object>`.
 - A `--screenshot` mode that renders one frame to a BMP file, for headless use and CI.
 
 ## Requirements
@@ -99,7 +103,9 @@ The suite covers CSS value parsing (colors, lengths, times, easings, transforms)
 - HTML and CSS support is intentionally scoped; this is not a full browser.
 - Inline (`<span>`) content flows as its own line rather than wrapping around block siblings.
 - Block layout has simplified margin collapsing (adjacent positive vertical margins collapse); not full CSS margin-collapsing semantics.
-- `opacity` applies to the element's own painting, not to its subtree.
+- `opacity` and `transform` composite the element's subtree through an offscreen texture when the renderer supports render targets; otherwise they fall back to per-paint alpha.
+- Multi-column containers balance columns at block granularity (boxes are not fragmented mid-line).
+- `@container` queries are evaluated against the viewport, not the container's inline size.
 - Event model is simplified (no capture/bubble phases, no full pointer event spec).
 - Windows and macOS support still needs validation.
 

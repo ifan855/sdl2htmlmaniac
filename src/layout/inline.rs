@@ -98,10 +98,20 @@ pub(crate) fn layout_inline_flow(
     abspos_containing: PixelRect,
 ) -> (Vec<LayoutBox>, f32) {
     let font_px = parent_font_px(parent_style, ctx, content_rect.width());
+    // Multi-column containers: children are laid out at column width and then
+    // distributed into columns once their heights are known.
+    let multicol = super::multicol_columns(parent_style, content_rect, ctx, parent_font_px(parent_style, ctx, content_rect.width()));
+    let layout_rect = match &multicol {
+        Some(m) => PixelRect::new(
+            content_rect.origin,
+            PixelSize::new(m.width, content_rect.size.height),
+        ),
+        None => content_rect,
+    };
     let mut flow = Flow {
         ctx,
         stylesheets,
-        content_rect,
+        content_rect: layout_rect,
         parent_style,
         parent_vars,
         abspos_containing,
@@ -120,7 +130,10 @@ pub(crate) fn layout_inline_flow(
     process_children(&html::children(element), &mut flow);
     place_pseudo(element, "after", &mut flow);
     flush_line(&mut flow);
-    (flow.boxes, flow.y)
+    match multicol {
+        Some(m) => super::columnize(flow.boxes, content_rect, flow.y, &m),
+        None => (flow.boxes, flow.y),
+    }
 }
 
 /// The element's element-siblings plus its index among them.

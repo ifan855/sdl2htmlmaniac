@@ -863,6 +863,32 @@ impl App {
         self.dirty = true;
     }
 
+    /// Move a `<select>` to its next `<option>` (wrapping around).
+    fn cycle_select(&mut self, element: &html::Handle) {
+        let options: Vec<html::Handle> = html::children(element)
+            .into_iter()
+            .filter(|c| html::tag_name(c).as_deref() == Some("option"))
+            .collect();
+        if options.is_empty() {
+            return;
+        }
+        let current = options
+            .iter()
+            .position(|o| html::get_attribute(o, "selected").is_some());
+        let next = match current {
+            Some(index) => (index + 1) % options.len(),
+            None => 0,
+        };
+        for (index, option) in options.iter().enumerate() {
+            if index == next {
+                set_dom_attribute(option, "selected", "");
+            } else {
+                remove_dom_attribute(option, "selected");
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Toggle a checkbox, or select a radio button within its group.
     fn toggle_checked(&mut self, element: &html::Handle) {
         let input_type = html::get_attribute(element, "type")
@@ -1172,6 +1198,18 @@ impl App {
             return;
         };
         let element = target.element.clone();
+
+        // Clicking a <select> (or anything inside it) cycles to the next option,
+        // which is how a no-JavaScript select control behaves.
+        let mut cursor = Some(element.clone());
+        while let Some(current) = cursor {
+            if html::tag_name(&current).as_deref() == Some("select") {
+                self.cycle_select(&current);
+                self.dispatch_event("change", &current);
+                return;
+            }
+            cursor = html::element_parent_handle(&current);
+        }
 
         // Clicking a <video> toggles playback (mpv-backed when available).
         if html::tag_name(&element).as_deref() == Some("video") {

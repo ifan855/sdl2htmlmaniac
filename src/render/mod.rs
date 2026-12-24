@@ -291,10 +291,13 @@ fn render_box(
         return;
     }
 
-    // Transform & subtree opacity: render into an offscreen target texture,
-    // then composite it with scaling/rotation and alpha modulation.
+    // Transform, subtree opacity, filters, clip-path and masks: render into an
+    // offscreen target, optionally post-process its pixels, then composite.
     let has_transform = !matches!(style.transform, Transform::None);
-    if has_transform || opacity < 0.999 {
+    let has_effects = !style.filter.trim().is_empty()
+        || !style.clip_path.trim().is_empty()
+        || !style.mask_image.trim().is_empty();
+    if has_transform || opacity < 0.999 || has_effects {
         if canvas.render_target_supported() {
             let rect = layout_box.rect;
             let w = rect.width().ceil().max(1.0) as u32;
@@ -302,14 +305,58 @@ fn render_box(
             if let Ok(mut target) = textures.create_texture_target(PixelFormatEnum::ARGB8888, w, h) {
                 let local_ox = -rect.origin.x;
                 let local_oy = -rect.origin.y;
+                let mut captured: Option<Vec<u8>> = None;
                 let target_result = canvas.with_texture_canvas(&mut target, |tc| {
                     tc.set_draw_color(SdlColor::RGBA(0, 0, 0, 0));
                     tc.clear();
                     render_box_flat(
                         tc, textures, fonts, layout_box, ctx, local_ox, local_oy, scroll_y,
                     );
+                    if has_effects {
+                        if let Ok(buffer) = tc.read_pixels(
+                            Some(SdlRect::new(0, 0, w as i32, h as i32)),
+                            PixelFormatEnum::ABGR8888,
+                        ) {
+                            captured = Some(buffer);
+                        }
+                    }
                 });
                 if target_result.is_ok() {
+                    // Filter / clip-path / mask: post-process the rendered pixels.
+                    if let Some(mut buffer) = captured {
+                        let (bw, bh) = (w as usize, h as usize);
+                        apply_filter_buffer(&mut buffer, bw, bh, &style.filter);
+                        apply_clip_path_mask(&mut buffer, bw, bh, &style.clip_path);
+                        apply_mask_image(&mut buffer, bw, bh, &style.mask_image, layout_box, ctx);
+                        if let Ok(mut processed) =
+                            textures.create_texture_static(PixelFormatEnum::ABGR8888, w, h)
+                        {
+                            if processed.update(None, &buffer, bw * 4).is_ok() {
+                                let (tx, ty, sx, sy, angle) =
+                                    decompose_transform(style, ctx, layout_box);
+                                let dest_w = (w as f32 * sx).max(1.0) as i32;
+                                let dest_h = (h as f32 * sy).max(1.0) as i32;
+                                let cx_offset = ((w as f32 * (sx - 1.0)) / 2.0) as i32;
+                                let cy_offset = ((h as f32 * (sy - 1.0)) / 2.0) as i32;
+                                let dest = SdlRect::new(
+                                    (rect.origin.x + ox + tx) as i32 - cx_offset,
+                                    (rect.origin.y + oy + ty) as i32 - cy_offset,
+                                    dest_w as u32,
+                                    dest_h as u32,
+                                );
+                                processed.set_blend_mode(blend_mode_for(&style.mix_blend_mode));
+                                if opacity < 0.999 {
+                                    processed.set_alpha_mod(
+                                        (opacity * 255.0).clamp(0.0, 255.0) as u8,
+                                    );
+                                }
+                                let _ = canvas.copy_ex(
+                                    &processed, None, dest, angle, None, false, false,
+                                );
+                                return;
+                            }
+                        }
+                    }
                     let (tx, ty, sx, sy, angle) = decompose_transform(style, ctx, layout_box);
                     let dest_w = (w as f32 * sx).max(1.0) as i32;
                     let dest_h = (h as f32 * sy).max(1.0) as i32;
@@ -371,6 +418,11 @@ fn render_box_flat(
     let font_px = layout_box.font_px(ctx);
     let radii = border_radii(style, font_px, ctx, rect.width(), rect.height());
 
+    // `backdrop-filter`: blur/tint whatever is already on screen behind the box.
+    if !style.backdrop_filter.trim().is_empty() {
+        paint_backdrop_filter(canvas, textures, layout_box, ctx, sdl_rect);
+    }
+
     // Box shadow (drawn behind the box).
     if let Some(ref shadow) = style.box_shadow {
         draw_box_shadow(canvas, sdl_rect, radii, shadow, opacity);
@@ -380,6 +432,9 @@ fn render_box_flat(
     paint_background_and_border(
         canvas, textures, layout_box, ctx, sdl_rect, radii, opacity,
     );
+
+    // Multi-column rules (`column-rule`).
+    draw_column_rules(canvas, layout_box, ctx, ox, oy, opacity);
 
     // `<progress>` / `<meter>` value fills.
     if let Some((fraction, kind)) = progress_fraction(&layout_box.element) {
@@ -1342,8 +1397,7 @@ fn draw_text_run(
         }
         let w = font::measure_line(line, &opts);
         draw_text_decoration(
-            canvas, &style.text_decoration, x, line_y, w, font_size_px,
-            box_height, sdl_color,
+            canvas, style, x, line_y, w, font_size_px, box_height, sdl_color,
         );
     }
 }
@@ -1393,9 +1447,84 @@ fn parse_text_shadow(layer: &str) -> (f32, f32, Color) {
     (dx, dy, color)
 }
 
+/// Paint one underline / overline / strike-through line honouring
+/// `text-decoration-style` and `-thickness`.
+fn paint_decoration_line(
+    canvas: &mut Canvas<Window>,
+    x: f32,
+    ly: f32,
+    width: f32,
+    thickness: u32,
+    kind: &str,
+    color: SdlColor,
+) {
+    canvas.set_draw_color(color);
+    let total = width.ceil().max(0.0) as i32;
+    let x0 = x as i32;
+    match kind {
+        "dashed" => {
+            let dash = (thickness as i32 * 3).max(4);
+            let mut cursor = 0;
+            while cursor < total {
+                let seg = dash.min(total - cursor);
+                let _ = canvas.fill_rect(SdlRect::new(
+                    x0 + cursor,
+                    ly as i32,
+                    seg as u32,
+                    thickness,
+                ));
+                cursor += dash * 2;
+            }
+        }
+        "dotted" => {
+            let step = (thickness as i32).max(2) * 2;
+            let mut cursor = 0;
+            while cursor < total {
+                let _ = canvas.fill_rect(SdlRect::new(
+                    x0 + cursor,
+                    ly as i32,
+                    thickness.min((total - cursor).max(1) as u32),
+                    thickness,
+                ));
+                cursor += step;
+            }
+        }
+        "double" => {
+            let gap = thickness.max(1);
+            let _ = canvas.fill_rect(SdlRect::new(x0, ly as i32, total.max(0) as u32, thickness));
+            let _ = canvas.fill_rect(SdlRect::new(
+                x0,
+                (ly + gap as f32 + thickness as f32) as i32,
+                total.max(0) as u32,
+                thickness,
+            ));
+        }
+        "wavy" => {
+            // Approximate a wave with short vertical jitters.
+            let step = (thickness as i32).max(2) * 2;
+            let mut cursor = 0;
+            let mut up = true;
+            while cursor < total {
+                let dy = if up { 0 } else { thickness as i32 };
+                up = !up;
+                let _ = canvas.fill_rect(SdlRect::new(
+                    x0 + cursor,
+                    ly as i32 + dy,
+                    (step as u32).min((total - cursor).max(1) as u32),
+                    thickness,
+                ));
+                cursor += step;
+            }
+        }
+        _ => {
+            let _ = canvas.fill_rect(SdlRect::new(x0, ly as i32, total.max(0) as u32, thickness));
+        }
+    }
+}
+
 fn draw_text_decoration(
     canvas: &mut Canvas<Window>,
-    decoration: &str,
+    style: &crate::css::ComputedStyle,
     x: f32,
     y: f32,
     width: f32,
@@ -1403,21 +1532,42 @@ fn draw_text_decoration(
     box_height: f32,
     color: SdlColor,
 ) {
-    let deco = decoration.to_lowercase();
-    if deco == "none" || width <= 0.0 {
+    let deco = style.text_decoration.to_lowercase();
+    if deco.is_empty() || deco == "none" || width <= 0.0 {
         return;
     }
-    canvas.set_draw_color(color);
+    let kind = style.text_decoration_style.trim().to_lowercase();
+    if kind == "none" {
+        return;
+    }
+    let resolve = |length: &Length| -> Option<f32> {
+        match length {
+            Length::Px(v) => Some(*v),
+            Length::Em(v) => Some(v * font_size_px),
+            Length::Rem(v) => Some(v * 16.0),
+            Length::Percent(v) => Some(v / 100.0 * font_size_px),
+            _ => None,
+        }
+    };
+    let thickness = resolve(&style.text_decoration_thickness)
+        .map(|v| (v.round().max(1.0)) as u32)
+        .unwrap_or_else(|| if font_size_px >= 28.0 { 2 } else { 1 });
+    let offset = resolve(&style.text_underline_offset).unwrap_or(0.0);
+    let deco_color = style
+        .text_decoration_color
+        .map(|c| c.to_sdl2_color())
+        .unwrap_or(color);
+
     if deco.contains("underline") {
-        let ly = y + font_size_px * 1.1;
-        let _ = canvas.fill_rect(SdlRect::new(x as i32, ly as i32, width.ceil() as u32, 1));
+        let ly = y + font_size_px * 1.02 + offset;
+        paint_decoration_line(canvas, x, ly, width, thickness, &kind, deco_color);
     }
     if deco.contains("line-through") {
         let ly = y + font_size_px * 0.62;
-        let _ = canvas.fill_rect(SdlRect::new(x as i32, ly as i32, width.ceil() as u32, 1));
+        paint_decoration_line(canvas, x, ly, width, thickness, &kind, deco_color);
     }
     if deco.contains("overline") {
-        let _ = canvas.fill_rect(SdlRect::new(x as i32, y as i32, width.ceil() as u32, 1));
+        paint_decoration_line(canvas, x, y + offset, width, thickness, &kind, deco_color);
     }
     let _ = box_height;
 }
@@ -1502,4 +1652,624 @@ pub fn create_window(
         .build()
         .map_err(|e| e.to_string())?;
     Ok(canvas)
+}
+
+// ---------------------------------------------------------------------------
+// CSS effects: filter, clip-path, mask-image, mix-blend-mode, backdrop-filter
+// ---------------------------------------------------------------------------
+
+/// SDL blend mode for a `mix-blend-mode` keyword.
+fn blend_mode_for(name: &str) -> BlendMode {
+    match name.trim().to_lowercase().as_str() {
+        "multiply" => BlendMode::Mul,
+        "screen" | "plus-lighter" | "lighten" => BlendMode::Add,
+        "difference" | "exclusion" | "overlay" | "darken" => BlendMode::Mod,
+        _ => BlendMode::Blend,
+    }
+}
+
+/// One parsed filter function: its name and numeric arguments.
+struct FilterFn {
+    name: String,
+    args: Vec<f32>,
+}
+
+/// Parse `blur(4px) grayscale(0.5)` into individual functions.
+fn parse_filter_functions(value: &str) -> Vec<FilterFn> {
+    let mut out = Vec::new();
+    let bytes: Vec<char> = value.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Function name.
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_whitespace() && bytes[i] != '(' {
+            i += 1;
+        }
+        let name: String = bytes[start..i].iter().collect::<String>().to_lowercase();
+        if i >= bytes.len() {
+            // Bare keyword such as `none`.
+            if !name.is_empty() && name != "none" {
+                out.push(FilterFn { name, args: Vec::new() });
+            }
+            break;
+        }
+        if bytes[i] != '(' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let arg_start = i;
+        while i < bytes.len() && bytes[i] != ')' {
+            i += 1;
+        }
+        let raw: String = bytes[arg_start..i.min(bytes.len())].iter().collect();
+        i += 1;
+        let args: Vec<f32> = raw
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|part| !part.trim().is_empty())
+            .map(|part| {
+                let part = part.trim();
+                if let Some(deg) = part.strip_suffix("deg") {
+                    deg.trim().parse::<f32>().unwrap_or(0.0).to_radians()
+                } else if let Some(px) = part.strip_suffix("px") {
+                    px.trim().parse::<f32>().unwrap_or(0.0)
+                } else if let Some(pct) = part.strip_suffix('%') {
+                    pct.trim().parse::<f32>().unwrap_or(0.0) / 100.0
+                } else {
+                    part.parse::<f32>().unwrap_or(0.0)
+                }
+            })
+            .collect();
+        out.push(FilterFn { name, args });
+    }
+    out
+}
+
+fn clamp_u8(value: f32) -> u8 {
+    value.clamp(0.0, 255.0) as u8
+}
+
+/// Apply a `filter` list to an RGBA buffer in place.
+fn apply_filter_buffer(buffer: &mut [u8], width: usize, height: usize, filter: &str) {
+    if filter.trim().is_empty() || width == 0 || height == 0 {
+        return;
+    }
+    for func in parse_filter_functions(filter) {
+        let amount = func.args.first().copied().unwrap_or(1.0);
+        match func.name.as_str() {
+            "blur" => box_blur_rgba(buffer, width, height, amount.max(0.0) as i32),
+            "brightness" => {
+                let k = amount.max(0.0);
+                for px in buffer.chunks_exact_mut(4) {
+                    px[0] = clamp_u8(px[0] as f32 * k);
+                    px[1] = clamp_u8(px[1] as f32 * k);
+                    px[2] = clamp_u8(px[2] as f32 * k);
+                }
+            }
+            "contrast" => {
+                let k = amount.max(0.0);
+                for px in buffer.chunks_exact_mut(4) {
+                    for channel in px.iter_mut().take(3) {
+                        let v = (*channel as f32 / 255.0 - 0.5) * k + 0.5;
+                        *channel = clamp_u8(v * 255.0);
+                    }
+                }
+            }
+            "grayscale" => {
+                let t = amount.clamp(0.0, 1.0);
+                for px in buffer.chunks_exact_mut(4) {
+                    let lum = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+                    for channel in px.iter_mut().take(3) {
+                        *channel = clamp_u8(*channel as f32 + (lum - *channel as f32) * t);
+                    }
+                }
+            }
+            "sepia" => {
+                let t = amount.clamp(0.0, 1.0);
+                for px in buffer.chunks_exact_mut(4) {
+                    let (r, g, b) = (px[0] as f32, px[1] as f32, px[2] as f32);
+                    let sr = 0.393 * r + 0.769 * g + 0.189 * b;
+                    let sg = 0.349 * r + 0.686 * g + 0.168 * b;
+                    let sb = 0.272 * r + 0.534 * g + 0.131 * b;
+                    px[0] = clamp_u8(r + (sr - r) * t);
+                    px[1] = clamp_u8(g + (sg - g) * t);
+                    px[2] = clamp_u8(b + (sb - b) * t);
+                }
+            }
+            "invert" => {
+                let t = amount.clamp(0.0, 1.0);
+                for px in buffer.chunks_exact_mut(4) {
+                    for channel in px.iter_mut().take(3) {
+                        let inverted = 255.0 - *channel as f32;
+                        *channel = clamp_u8(*channel as f32 + (inverted - *channel as f32) * t);
+                    }
+                }
+            }
+            "opacity" => {
+                let t = amount.clamp(0.0, 1.0);
+                for px in buffer.chunks_exact_mut(4) {
+                    px[3] = clamp_u8(px[3] as f32 * t);
+                }
+            }
+            "saturate" => {
+                let k = amount.max(0.0);
+                for px in buffer.chunks_exact_mut(4) {
+                    let r = px[0] as f32;
+                    let g = px[1] as f32;
+                    let b = px[2] as f32;
+                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    px[0] = clamp_u8(lum + (r - lum) * k);
+                    px[1] = clamp_u8(lum + (g - lum) * k);
+                    px[2] = clamp_u8(lum + (b - lum) * k);
+                }
+            }
+            "hue-rotate" => {
+                let angle = func.args.first().copied().unwrap_or(0.0);
+                let (sin_a, cos_a) = angle.sin_cos();
+                for px in buffer.chunks_exact_mut(4) {
+                    let r = px[0] as f32;
+                    let g = px[1] as f32;
+                    let b = px[2] as f32;
+                    let m00 = 0.213 + cos_a * 0.787 - sin_a * 0.213;
+                    let m01 = 0.715 - cos_a * 0.715 - sin_a * 0.715;
+                    let m02 = 0.072 - cos_a * 0.072 + sin_a * 0.928;
+                    let m10 = 0.213 - cos_a * 0.213 + sin_a * 0.143;
+                    let m11 = 0.715 + cos_a * 0.285 + sin_a * 0.140;
+                    let m12 = 0.072 - cos_a * 0.072 - sin_a * 0.283;
+                    let m20 = 0.213 - cos_a * 0.213 - sin_a * 0.787;
+                    let m21 = 0.715 - cos_a * 0.715 + sin_a * 0.715;
+                    let m22 = 0.072 + cos_a * 0.928 + sin_a * 0.072;
+                    px[0] = clamp_u8(m00 * r + m01 * g + m02 * b);
+                    px[1] = clamp_u8(m10 * r + m11 * g + m12 * b);
+                    px[2] = clamp_u8(m20 * r + m21 * g + m22 * b);
+                }
+            }
+            "drop-shadow" => {
+                // args: offset-x, offset-y, blur (colour is ignored: use alpha).
+                let dx = func.args.first().copied().unwrap_or(0.0) as i32;
+                let dy = func.args.get(1).copied().unwrap_or(0.0) as i32;
+                let blur = func.args.get(2).copied().unwrap_or(0.0);
+                let mut shadow = vec![0u8; buffer.len()];
+                for (dst, src) in shadow.chunks_exact_mut(4).zip(buffer.chunks_exact(4)) {
+                    dst[0] = 0;
+                    dst[1] = 0;
+                    dst[2] = 0;
+                    dst[3] = (src[3] as f32 * 0.55) as u8;
+                }
+                box_blur_rgba(&mut shadow, width, height, blur.max(0.0) as i32);
+                let mut shifted = vec![0u8; buffer.len()];
+                for y in 0..height {
+                    for x in 0..width {
+                        let sx = x as i32 - dx;
+                        let sy = y as i32 - dy;
+                        if sx < 0 || sy < 0 || sx >= width as i32 || sy >= height as i32 {
+                            continue;
+                        }
+                        let src = (sy as usize * width + sx as usize) * 4;
+                        let dst = (y * width + x) * 4;
+                        shifted[dst..dst + 4].copy_from_slice(&shadow[src..src + 4]);
+                    }
+                }
+                // Composite the shadow under the original pixels.
+                for (dst, shadow) in buffer.chunks_exact_mut(4).zip(shifted.chunks_exact(4)) {
+                    let sa = shadow[3] as f32 / 255.0;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let da = dst[3] as f32 / 255.0;
+                    let out_a = sa + da * (1.0 - sa);
+                    if out_a <= 0.0 {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        let v = (shadow[c] as f32 * sa + dst[c] as f32 * da * (1.0 - sa)) / out_a;
+                        dst[c] = clamp_u8(v);
+                    }
+                    dst[3] = clamp_u8(out_a * 255.0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Separable box blur (two passes) over an RGBA buffer.
+fn box_blur_rgba(buffer: &mut [u8], width: usize, height: usize, radius: i32) {
+    let radius = radius.clamp(0, 64) as usize;
+    if radius == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let mut temp = buffer.to_vec();
+    // Horizontal pass.
+    for y in 0..height {
+        for x in 0..width {
+            let lo = x.saturating_sub(radius);
+            let hi = (x + radius).min(width - 1);
+            let count = (hi - lo + 1) as f32;
+            let mut sums = [0f32; 4];
+            for sx in lo..=hi {
+                let idx = (y * width + sx) * 4;
+                for c in 0..4 {
+                    sums[c] += temp[idx + c] as f32;
+                }
+            }
+            let dst = (y * width + x) * 4;
+            for c in 0..4 {
+                buffer[dst + c] = clamp_u8(sums[c] / count);
+            }
+        }
+    }
+    // Vertical pass.
+    temp.copy_from_slice(buffer);
+    for y in 0..height {
+        for x in 0..width {
+            let lo = y.saturating_sub(radius);
+            let hi = (y + radius).min(height - 1);
+            let count = (hi - lo + 1) as f32;
+            let mut sums = [0f32; 4];
+            for sy in lo..=hi {
+                let idx = (sy * width + x) * 4;
+                for c in 0..4 {
+                    sums[c] += temp[idx + c] as f32;
+                }
+            }
+            let dst = (y * width + x) * 4;
+            for c in 0..4 {
+                buffer[dst + c] = clamp_u8(sums[c] / count);
+            }
+        }
+    }
+}
+
+/// One clip-path primitive.
+enum ClipShape {
+    Inset(f32, f32, f32, f32, f32),
+    Circle(f32, f32, f32),
+    Ellipse(f32, f32, f32, f32),
+    Polygon(Vec<(f32, f32)>),
+    None,
+}
+
+fn clip_point(value: &str, axis: usize, width: f32, height: f32) -> f32 {
+    let value = value.trim();
+    let reference = if axis == 0 { width } else { height };
+    if let Some(pct) = value.strip_suffix('%') {
+        pct.trim().parse::<f32>().unwrap_or(0.0) / 100.0 * reference
+    } else if let Some(px) = value.strip_suffix("px") {
+        px.trim().parse::<f32>().unwrap_or(0.0)
+    } else {
+        match value {
+            "left" | "top" => 0.0,
+            "right" | "bottom" | "center" => {
+                if value == "center" {
+                    reference / 2.0
+                } else {
+                    reference
+                }
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// Parse a `clip-path` value into a shape (percentages resolved against the box).
+fn parse_clip_shape(value: &str, width: f32, height: f32) -> ClipShape {
+    let value = value.trim();
+    let lower = value.to_lowercase();
+    if let Some(inner) = lower.strip_prefix("inset(").and_then(|v| v.strip_suffix(')')) {
+        let (lengths, radius) = match inner.split_once(" round ") {
+            Some((l, r)) => (l, crate::css::Length::parse(r.trim())),
+            None => (inner, None),
+        };
+        let parts: Vec<&str> = lengths.split_whitespace().collect();
+        let mut offsets = [0f32; 4];
+        let resolve = |token: &str, axis: usize| -> f32 {
+            let reference = if axis == 0 { width } else { height };
+            if let Some(pct) = token.trim().strip_suffix('%') {
+                pct.trim().parse::<f32>().unwrap_or(0.0) / 100.0 * reference
+            } else if let Some(px) = token.trim().strip_suffix("px") {
+                px.trim().parse::<f32>().unwrap_or(0.0)
+            } else {
+                token.trim().parse::<f32>().unwrap_or(0.0)
+            }
+        };
+        match parts.len() {
+            1 => {
+                offsets[0] = resolve(parts[0], 1);
+                offsets[1] = resolve(parts[0], 0);
+                offsets[2] = resolve(parts[0], 1);
+                offsets[3] = resolve(parts[0], 0);
+            }
+            2 => {
+                offsets[0] = resolve(parts[0], 1);
+                offsets[2] = resolve(parts[0], 1);
+                offsets[1] = resolve(parts[1], 0);
+                offsets[3] = resolve(parts[1], 0);
+            }
+            3 => {
+                offsets[0] = resolve(parts[0], 1);
+                offsets[1] = resolve(parts[1], 0);
+                offsets[2] = resolve(parts[2], 1);
+                offsets[3] = resolve(parts[1], 0);
+            }
+            _ if parts.len() >= 4 => {
+                offsets[0] = resolve(parts[0], 1);
+                offsets[1] = resolve(parts[1], 0);
+                offsets[2] = resolve(parts[2], 1);
+                offsets[3] = resolve(parts[3], 0);
+            }
+            _ => {}
+        }
+        let round = radius
+            .and_then(|l| match l {
+                crate::css::Length::Px(px) => Some(px),
+                crate::css::Length::Percent(p) => Some(p / 100.0 * width.min(height)),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        return ClipShape::Inset(offsets[0], offsets[1], offsets[2], offsets[3], round);
+    }
+    if let Some(inner) = lower.strip_prefix("circle(").and_then(|v| v.strip_suffix(')')) {
+        let (radius_part, center_part) = match inner.split_once(" at ") {
+            Some((r, c)) => (r.trim(), c.trim()),
+            None => (inner.trim(), ""),
+        };
+        let mut cx = width / 2.0;
+        let mut cy = height / 2.0;
+        if !center_part.is_empty() {
+            let parts: Vec<&str> = center_part.split_whitespace().collect();
+            if let Some(x) = parts.first() {
+                cx = clip_point(x, 0, width, height);
+            }
+            if let Some(y) = parts.get(1) {
+                cy = clip_point(y, 1, width, height);
+            }
+        }
+        let mut radius = width.min(height) / 2.0;
+        if !radius_part.is_empty() && radius_part != "closest-side" {
+            radius = match radius_part {
+                "farthest-side" => width.max(height) / 2.0,
+                other => {
+                    if let Some(pct) = other.strip_suffix('%') {
+                        // Percent radius resolves against sqrt(w²+h²)/sqrt(2).
+                        let reference = ((width * width + height * height) / 2.0).sqrt();
+                        pct.trim().parse::<f32>().unwrap_or(50.0) / 100.0 * reference
+                    } else if let Some(px) = other.strip_suffix("px") {
+                        px.trim().parse::<f32>().unwrap_or(0.0)
+                    } else {
+                        width.min(height) / 2.0
+                    }
+                }
+            };
+        }
+        return ClipShape::Circle(cx, cy, radius.max(0.0));
+    }
+    if let Some(inner) = lower.strip_prefix("ellipse(").and_then(|v| v.strip_suffix(')')) {
+        let (radius_part, center_part) = match inner.split_once(" at ") {
+            Some((r, c)) => (r.trim(), c.trim()),
+            None => (inner.trim(), ""),
+        };
+        let mut cx = width / 2.0;
+        let mut cy = height / 2.0;
+        if !center_part.is_empty() {
+            let parts: Vec<&str> = center_part.split_whitespace().collect();
+            if let Some(x) = parts.first() {
+                cx = clip_point(x, 0, width, height);
+            }
+            if let Some(y) = parts.get(1) {
+                cy = clip_point(y, 1, width, height);
+            }
+        }
+        let mut rx = width / 2.0;
+        let mut ry = height / 2.0;
+        let parts: Vec<&str> = radius_part.split_whitespace().collect();
+        if let Some(rx_part) = parts.first() {
+            if *rx_part != "closest-side" && !rx_part.is_empty() {
+                rx = clip_point(rx_part, 0, width, height).max(0.5);
+            }
+        }
+        if let Some(ry_part) = parts.get(1) {
+            if *ry_part != "closest-side" && !ry_part.is_empty() {
+                ry = clip_point(ry_part, 1, width, height).max(0.5);
+            }
+        }
+        return ClipShape::Ellipse(cx, cy, rx.max(0.5), ry.max(0.5));
+    }
+    if let Some(inner) = lower.strip_prefix("polygon(").and_then(|v| v.strip_suffix(')')) {
+        let mut points: Vec<(f32, f32)> = Vec::new();
+        for part in inner.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let coords: Vec<&str> = part
+                .trim_start_matches(|c: char| c.is_alphabetic() || c == ' ')
+                .split_whitespace()
+                .collect();
+            if coords.len() < 2 {
+                continue;
+            }
+            points.push((
+                clip_point(coords[0], 0, width, height),
+                clip_point(coords[1], 1, width, height),
+            ));
+        }
+        if points.len() >= 3 {
+            return ClipShape::Polygon(points);
+        }
+    }
+    ClipShape::None
+}
+
+fn shape_contains(shape: &ClipShape, x: f32, y: f32, width: f32, height: f32) -> bool {
+    match shape {
+        ClipShape::None => true,
+        ClipShape::Inset(top, right, bottom, left, round) => {
+            let _ = round;
+            x >= *left && x <= width - *right && y >= *top && y <= height - *bottom
+        }
+        ClipShape::Circle(cx, cy, r) => {
+            let dx = x - cx;
+            let dy = y - cy;
+            dx * dx + dy * dy <= r * r
+        }
+        ClipShape::Ellipse(cx, cy, rx, ry) => {
+            let dx = (x - cx) / rx;
+            let dy = (y - cy) / ry;
+            dx * dx + dy * dy <= 1.0
+        }
+        ClipShape::Polygon(points) => {
+            let mut inside = false;
+            let mut j = points.len() - 1;
+            for i in 0..points.len() {
+                let (xi, yi) = points[i];
+                let (xj, yj) = points[j];
+                if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside
+        }
+    }
+}
+
+/// Zero the alpha of pixels outside a `clip-path`.
+fn apply_clip_path_mask(buffer: &mut [u8], width: usize, height: usize, clip_path: &str) {
+    if clip_path.trim().is_empty() {
+        return;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let shape = parse_clip_shape(clip_path, w, h);
+    if matches!(shape, ClipShape::None) {
+        return;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let inside = shape_contains(&shape, x as f32 + 0.5, y as f32 + 0.5, w, h);
+            if !inside {
+                let idx = (y * width + x) * 4;
+                buffer[idx + 3] = 0;
+            }
+        }
+    }
+}
+
+/// Multiply the alpha channel by a `mask-image` (raster mask only).
+fn apply_mask_image(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    mask: &str,
+    layout_box: &LayoutBox,
+    ctx: &LayoutContext,
+) {
+    if mask.trim().is_empty() || width == 0 || height == 0 {
+        return;
+    }
+    let Some(url) = extract_urls(mask).into_iter().next() else {
+        return;
+    };
+    let Some(image) = ctx.assets.borrow_mut().image(&url) else {
+        return;
+    };
+    let (mw, mh) = (image.width as f32, image.height as f32);
+    if mw <= 0.0 || mh <= 0.0 {
+        return;
+    }
+    let _ = layout_box;
+    let image_stride = image.width as usize * 4;
+    let sx = mw / width as f32;
+    let sy = mh / height as f32;
+    for y in 0..height {
+        for x in 0..width {
+            let mx = ((x as f32 * sx) as usize).min(image.width.saturating_sub(1) as usize);
+            let my = ((y as f32 * sy) as usize).min(image.height.saturating_sub(1) as usize);
+            let mask_alpha = image.rgba[my * image_stride + mx * 4 + 3] as f32 / 255.0;
+            let idx = (y * width + x) * 4;
+            buffer[idx + 3] = clamp_u8(buffer[idx + 3] as f32 * mask_alpha);
+        }
+    }
+}
+
+/// `backdrop-filter`: filter what is already on screen behind the box.
+fn paint_backdrop_filter(
+    canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    layout_box: &LayoutBox,
+    ctx: &LayoutContext,
+    rect: SdlRect,
+) {
+    if rect.width() == 0 || rect.height() == 0 {
+        return;
+    }
+    let Ok(mut buffer) = canvas.read_pixels(Some(rect), PixelFormatEnum::ABGR8888) else {
+        return;
+    };
+    apply_filter_buffer(
+        &mut buffer,
+        rect.width() as usize,
+        rect.height() as usize,
+        &layout_box.style.backdrop_filter,
+    );
+    let _ = ctx;
+    if let Ok(mut texture) =
+        textures.create_texture_static(PixelFormatEnum::ABGR8888, rect.width(), rect.height())
+    {
+        if texture
+            .update(None, &buffer, rect.width() as usize * 4)
+            .is_ok()
+        {
+            texture.set_blend_mode(BlendMode::None);
+            let _ = canvas.copy(&texture, None, rect);
+        }
+    }
+}
+
+/// Draw `column-rule` lines between the columns of a multicol container.
+fn draw_column_rules(
+    canvas: &mut Canvas<Window>,
+    layout_box: &LayoutBox,
+    ctx: &LayoutContext,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+) {
+    let style = &layout_box.style;
+    if style.column_count < 2 && matches!(style.column_width, Length::Auto | Length::None) {
+        return;
+    }
+    if style.column_rule_style == "none" || style.column_rule_style.is_empty() {
+        return;
+    }
+    let font_px = layout_box.font_px(ctx);
+    let content = layout_box.content_rect(ctx);
+    let Some(multicol) = crate::layout::multicol_columns(style, content, ctx, font_px) else {
+        return;
+    };
+    let width = match &style.column_rule_width {
+        Length::Auto | Length::None => 1.0,
+        length => resolve_len(length.clone(), font_px, ctx, content.width()),
+    };
+    if width <= 0.0 {
+        return;
+    }
+    let color = Color::rgba(
+        style.column_rule_color.r,
+        style.column_rule_color.g,
+        style.column_rule_color.b,
+        style.column_rule_color.a * opacity,
+    );
+    canvas.set_draw_color(color.to_sdl2_color());
+    let top = content.origin.y + oy;
+    let height = content.height().max(0.0) as u32;
+    for i in 1..multicol.count {
+        let x = content.origin.x + ox + i as f32 * (multicol.width + multicol.gap) - multicol.gap / 2.0;
+        let _ = canvas.fill_rect(SdlRect::new(
+            (x - width / 2.0) as i32,
+            top as i32,
+            width.max(1.0) as u32,
+            height,
+        ));
+    }
 }
