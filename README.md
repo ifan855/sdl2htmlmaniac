@@ -19,16 +19,41 @@ Linux is the primary development target. macOS and Windows code paths are presen
 - Multi-column layout: `column-count`, `column-width`, `column-gap`, `column-rule`, `column-fill`.
 - Relational selectors: `:has(...)` alongside `:is()`, `:where()` and `:not()`.
 - System font discovery and glyph rendering with `fontdue`; no online fonts.
+- `<marquee>` with the classic attributes: `direction`, `behavior` (scroll / slide / alternate),
+  `scrollamount`, `scrolldelay` (with the historical 60ms clamp unless `truespeed` is set),
+  `loop` and CSS styling. The scroll position is a pure function of the clock, so marquees
+  keep moving smoothly across relayouts.
+- CSS custom properties cascade from the document element: `:root { --x: … }` variables are
+  inherited by the whole tree, and `var(...)` references resolve anywhere inside a value
+  (gradient stops, shadows, `calc()`), not only when they are the whole value.
+- Missing images render a placeholder frame (with the `alt` text) instead of vanishing.
+- `content` values decode CSS string escapes, so `content: "\2022"` paints a bullet
+  glyph instead of literal backslash text; `<ins>` and every other phrasing element
+  default to `display: inline` per the HTML spec.
 - A JSON-based IPC protocol and the `shm-cli` utility. Commands are applied to the live page.
 - Command-based event listeners: register a command that runs when an element receives an event — no JavaScript. The runtime emits mouse/pointer-style events (see below) and dispatches them by real CSS selector matching.
 - Minimal built-in UA defaults (heading sizes, paragraph margins, `b`/`strong`/`i`/`em`).
 - No-JavaScript form and media controls: checkbox/radio toggling, text inputs, `<select>` cycling through its options on click, and placeholder frames for `<audio>`, `<iframe>`, `<embed>` and `<object>`.
 - A `--screenshot` mode that renders one frame to a BMP file, for headless use and CI.
-- Accelerated drawing: the window asks SDL for a hardware renderer with vsync
-  (falling back to the default backend), the loop sleeps only what is left of a
-  60 Hz frame, and rasterised text lines are cached as GPU textures, so repeated
-  frames (hover transitions, running animations) only blit instead of
-  re-rasterising every glyph.
+- Fully GPU-composited drawing. The window asks SDL for a hardware renderer
+  with vsync (falling back to the default backend with a loud warning), the
+  loop sleeps only what is left of a 60 Hz frame, and the active backend name
+  is printed at startup. Everything that used to touch CPU pixels per frame is
+  now cached as GPU textures and drawn with single blits:
+  - rasterised text lines (per text + style + shadow blur),
+  - scaled / rounded images (per image + crop + size + radii),
+  - rounded rectangles (a white coverage mask tinted with `SDL_SetColorMod`),
+  - gradients (per CSS value + size),
+  - layered box shadows, including `inset` rings (baked once per shape),
+  - `filter` / `clip-path` / `mask-image` composites and `backdrop-filter`
+    samples (recomputed only when the element, its size, its effects or the
+    document change; subtrees containing `<video>` or `<marquee>` are never
+    served from cache),
+  - `<video>` frames through per-element streaming textures (paused video is
+    one blit per frame).
+
+  CPU pixel work still happens once per unique asset — on first paint or when
+  its inputs change — after which the steady-state frame is pure GPU work.
 
 ## Requirements
 
@@ -72,7 +97,15 @@ Render one frame to a file without opening an interactive window (e.g. for CI):
 SDL_VIDEODRIVER=dummy cargo run --bin sdl2htmlmaniac -- --demo --screenshot out.bmp
 ```
 
-The renderer prints the IPC socket or pipe name when it starts.
+Useful screenshot options:
+
+- `--window WxH` overrides the initial window size (e.g. `--window 1180x6000`
+  for a full-page capture).
+- `--wait-ms N` settles animations and video players for `N` milliseconds before
+  the frame is captured, so keyframes and video frames are mid-flight.
+
+The renderer prints the IPC socket or pipe name and the active SDL render
+backend when it starts.
 
 ## IPC CLI
 
@@ -106,14 +139,15 @@ On Unix, the IPC name is `/tmp/shm-<pid>.sock`. Windows uses a named pipe derive
 cargo test
 ```
 
-The suite covers CSS value parsing (colors, lengths, times, easings, transforms), the stylesheet parser (selectors, attribute operators, `@keyframes`, comments, `!important`), style computation (specificity, variables with fallbacks, em/rem cascading, per-element overrides), events, the IPC protocol, and layout integration tests (block stacking, flex grow, grid implicit rows and gaps, hidden-element placement, text heights and wrapping).
+The suite covers CSS value parsing (colors, lengths, times, easings, transforms), the stylesheet parser (selectors, attribute operators, `@keyframes`, comments, `!important`), style computation (specificity, `:root` variable inheritance, nested `var()` substitution, em/rem cascading, per-element overrides, animation value round-trips), events, the IPC protocol, layout integration tests (block stacking, flex grow, grid implicit rows and gaps, hidden-element placement, text heights and wrapping), and — when built with the default `media-mpv` feature — a libmpv smoke test that decodes a real frame.
 
 ## Scope and limitations
 
 - No JavaScript or WebGL.
 - No browser scrollbars.
 - HTML and CSS support is intentionally scoped; this is not a full browser.
-- Inline (`<span>`) content flows as its own line rather than wrapping around block siblings.
+- Inline (`<span>`) content shrinks to fit like a single box; long inline
+  content is not fragmented across the parent's lines.
 - Block layout has simplified margin collapsing (adjacent positive vertical margins collapse); not full CSS margin-collapsing semantics.
 - `opacity` and `transform` composite the element's subtree through an offscreen texture when the renderer supports render targets; otherwise they fall back to per-paint alpha.
 - Multi-column containers balance columns at block granularity (boxes are not fragmented mid-line).

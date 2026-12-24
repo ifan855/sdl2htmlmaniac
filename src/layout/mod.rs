@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use euclid::{Point2D, Rect, Size2D, Vector2D};
 use markup5ever_rcdom::Handle;
@@ -46,6 +47,9 @@ pub struct LayoutContext {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub root_font_size: f32,
+    /// Monotonic document epoch: bumped on every relayout so the renderer's
+    /// effect/backdrop caches can tell stale composites from current ones.
+    pub frame_epoch: u64,
     /// Per-element style overrides keyed by element pointer.
     /// Applied with the highest priority by `compute_style`; used for
     /// running CSS animations and IPC-driven transitions.
@@ -63,6 +67,7 @@ impl Default for LayoutContext {
             viewport_width: 800.0,
             viewport_height: 600.0,
             root_font_size: 16.0,
+            frame_epoch: 0,
             style_overrides: HashMap::new(),
             assets: Rc::new(RefCell::new(AssetStore::new(None))),
             inner_scroll: Rc::new(RefCell::new(HashMap::new())),
@@ -99,6 +104,49 @@ pub struct LayoutBox {
     pub scroll_top: f32,
     /// Text run is a form control placeholder (painted grey by the renderer).
     pub placeholder: bool,
+    /// Which pseudo-element this box paints (`::before`/`::after`), if any.
+    pub pseudo: Option<String>,
+    /// Live scroll state for a `<marquee>` element.
+    pub marquee: Option<MarqueeState>,
+}
+
+/// Parsed `<marquee>` attributes and the box/content extents the scrolling
+/// animation needs. Computed once during layout; the render loop derives the
+/// live offset from `marquee_offset` (pure function of the clock, so the
+/// animation stays continuous across relayouts).
+#[derive(Debug, Clone)]
+pub struct MarqueeState {
+    pub direction: MarqueeDirection,
+    pub behavior: MarqueeBehavior,
+    /// Pixels travelled per millisecond (`scrollamount` px per `scrolldelay` ms).
+    pub px_per_ms: f32,
+    /// One full cycle of the scroll: the distance content travels per pass.
+    pub travel: f32,
+    /// Hold time at the end of a cycle, in milliseconds.
+    pub hold_ms: f32,
+    /// `None` = infinite loop.
+    pub loops: Option<u32>,
+    /// Border-box size of the marquee element.
+    pub box_w: f32,
+    pub box_h: f32,
+    /// Extent of the scrolled content, measured at layout time.
+    pub content_w: f32,
+    pub content_h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarqueeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarqueeBehavior {
+    Scroll,
+    Slide,
+    Alternate,
 }
 
 impl LayoutBox {
@@ -122,6 +170,8 @@ impl LayoutBox {
             sticky_container: None,
             scroll_top: 0.0,
             placeholder: false,
+            pseudo: None,
+            marquee: None,
         }
     }
 }
@@ -302,6 +352,13 @@ fn estimated_content_height(
         .collect();
     if !element_children.is_empty() {
         let mut stacked: f32 = 0.0;
+        // Inline-level children sit on line boxes at least as tall as the
+        // child itself. Skipping them made a <figure> wrapping a 150px inline
+        // <svg> (or a text-only grid tile) estimate far too short, and
+        // grid/flex/table sizing then clipped or squashed the real content.
+        let mut inline_line: f32 = 0.0;
+        let mut inline_stack: f32 = 0.0;
+        let has_direct_text = height > line_height_px(style, font_px) * 0.5;
         let mut any_block_child = false;
         for (index, child) in element_children.iter().enumerate() {
             let (child_style, _) = compute_style(
@@ -323,6 +380,36 @@ fn estimated_content_height(
                 child_style.display,
                 Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
             ) {
+                let child_font_px = child_style.font_size.to_px(
+                    ctx.root_font_size,
+                    ctx.root_font_size,
+                    ctx.viewport_width,
+                    ctx.viewport_height,
+                    content_width,
+                );
+                let margin_t =
+                    resolve(child_style.margin.top.clone(), child_font_px, ctx, content_width);
+                let margin_b =
+                    resolve(child_style.margin.bottom.clone(), child_font_px, ctx, content_width);
+                let est = estimated_border_height(
+                    child,
+                    &child_style,
+                    vars,
+                    ctx,
+                    stylesheets,
+                    content_width,
+                );
+                // With sibling text, inline children ride along the text's
+                // own lines and only taller-than-a-line children (a tall
+                // inline-block) add height. With no text at all, the inline
+                // children are the content: each estimated line stacks.
+                let line_h = line_height_px(&child_style, child_font_px);
+                if has_direct_text {
+                    inline_line =
+                        inline_line.max((est + margin_t + margin_b - line_h).max(0.0));
+                } else {
+                    inline_stack += est + margin_t + margin_b;
+                }
                 continue;
             }
             any_block_child = true;
@@ -348,6 +435,12 @@ fn estimated_content_height(
         }
         if any_block_child {
             height = height.max(stacked);
+        }
+        if inline_line > 0.0 {
+            height += inline_line;
+        }
+        if !has_direct_text {
+            height = height.max(inline_stack);
         }
     }
 
@@ -413,6 +506,7 @@ pub fn layout_document(
         .or_else(|| html::find_first_by_tag(document, "html"))
         .unwrap_or_else(|| document.clone());
 
+    let root_tag = html::tag_name(&root).unwrap_or_default();
     // Resolve `@media` queries against the current viewport once, so every
     // downstream style computation sees only the rules that apply.
     let media_env = crate::css::parser::MediaEnv::new(ctx.viewport_width, ctx.viewport_height);
@@ -429,12 +523,39 @@ pub fn layout_document(
         .cloned()
         .collect();
 
+    // Custom properties authored on `:root` / `html` must be visible to the
+    // whole document. The layout root is <body>, so its variable map starts
+    // from the html element's computed variables.
+    let root_vars = if root_tag == "body" {
+        html::find_first_by_tag(document, "html")
+            .map(|html_el| {
+                let html_siblings: Vec<Handle> = html::children(&html_el)
+                    .into_iter()
+                    .filter(|h| html::is_element(h))
+                    .collect();
+                compute_style(
+                    &html_el,
+                    stylesheets,
+                    None,
+                    &CssVariables::new(),
+                    0,
+                    &html_siblings,
+                    ctx.root_font_size,
+                    &ctx.style_overrides,
+                )
+                .1
+            })
+            .unwrap_or_default()
+    } else {
+        CssVariables::new()
+    };
+
     let (style, vars) = if html::is_element(&root) {
         compute_style(
             &root,
             stylesheets,
             None,
-            &CssVariables::new(),
+            &root_vars,
             0,
             &root_element_children,
             ctx.root_font_size,
@@ -483,6 +604,7 @@ pub fn layout_document(
         &root_box.style,
         &vars,
         viewport_rect,
+        false,
     );
 
     // If root height is auto-like in practice, grow to fit content.
@@ -531,6 +653,7 @@ fn layout_children(
     parent_style: &ComputedStyle,
     parent_vars: &CssVariables,
     abspos_containing: PixelRect,
+    shrink_wrap: bool,
 ) -> Vec<LayoutBox> {
     let children = html::children(element);
     let element_children: Vec<Handle> = children
@@ -570,7 +693,7 @@ fn layout_children(
         _ => {
             let (boxes, _) = inline::layout_inline_flow(
                 element, content_rect, ctx, stylesheets, parent_style, parent_vars,
-                abspos_containing,
+                abspos_containing, shrink_wrap,
             );
             boxes
         }
@@ -839,7 +962,7 @@ pub(crate) fn layout_element_box(
         }
     }
     b.children = layout_children(
-        element, content, ctx, stylesheets, &b.style, &b.variables, child_abspos,
+        element, content, ctx, stylesheets, &b.style, &b.variables, child_abspos, shrink_to_fit,
     );
 
     if auto_height {
@@ -890,8 +1013,142 @@ pub(crate) fn layout_element_box(
     // `overflow: auto|scroll` containers can be scrolled by the UI layer.
     apply_inner_scroll(&mut b, ctx);
 
+    // `<marquee>`: capture the scroll attributes and the content extent so the
+    // renderer can translate the children by a time-based offset every frame.
+    if html::tag_name(element).as_deref() == Some("marquee") {
+        b.marquee = marquee_state_for(element, &b, content, ctx);
+    }
+
     apply_positioning(&mut b, abspos_containing, ctx);
     b
+}
+
+/// Parse a `<marquee>` element's attributes into a [`MarqueeState`].
+///
+/// Classic defaults: `scrollamount=6`, `scrolldelay=85` (values below 60 ms
+/// are clamped unless `truespeed` is set), `direction=left`,
+/// `behavior=scroll`, `loop=infinite`.
+fn marquee_state_for(
+    element: &Handle,
+    b: &LayoutBox,
+    content: PixelRect,
+    ctx: &LayoutContext,
+) -> Option<MarqueeState> {
+    let attr = |name: &str| html::get_attribute(element, name).unwrap_or_default();
+    let direction = match attr("direction").to_lowercase().as_str() {
+        "right" => MarqueeDirection::Right,
+        "up" => MarqueeDirection::Up,
+        "down" => MarqueeDirection::Down,
+        _ => MarqueeDirection::Left,
+    };
+    let behavior = match attr("behavior").to_lowercase().as_str() {
+        "slide" => MarqueeBehavior::Slide,
+        "alternate" => MarqueeBehavior::Alternate,
+        _ => MarqueeBehavior::Scroll,
+    };
+    let amount = attr("scrollamount").trim().parse::<f32>().unwrap_or(6.0).max(0.0);
+    let mut delay = attr("scrolldelay").trim().parse::<f32>().unwrap_or(85.0).max(1.0);
+    if attr("truespeed").is_empty() && delay < 60.0 {
+        // Browsers historically clamp tiny delays unless truespeed is given.
+        delay = 60.0;
+    }
+    let loops = match attr("loop").trim().parse::<i64>() {
+        Ok(n) if n < 0 => None,
+        Ok(0) => Some(1),
+        Ok(n) => Some(n as u32),
+        Err(_) => None,
+    };
+    // Content extent: how far the children reach inside the marquee.
+    let mut max_x = content.origin.x;
+    let mut max_y = content.origin.y;
+    let mut min_x = content.origin.x;
+    let mut min_y = content.origin.y;
+    for c in &b.children {
+        max_x = max_x.max(c.rect.max_x());
+        max_y = max_y.max(c.rect.max_y());
+        min_x = min_x.min(c.rect.origin.x);
+        min_y = min_y.min(c.rect.origin.y);
+    }
+    let content_w = (max_x - min_x).max(0.0);
+    let content_h = (max_y - min_y).max(0.0);
+    let box_w = b.rect.width().max(1.0);
+    let box_h = b.rect.height().max(1.0);
+    let travel = match direction {
+        MarqueeDirection::Left | MarqueeDirection::Right => content_w + box_w,
+        MarqueeDirection::Up | MarqueeDirection::Down => content_h + box_h,
+    };
+    let _ = ctx;
+    Some(MarqueeState {
+        direction,
+        behavior,
+        px_per_ms: (amount / delay).max(0.0001),
+        travel: travel.max(1.0),
+        hold_ms: 1500.0,
+        loops,
+        box_w,
+        box_h,
+        content_w,
+        content_h,
+    })
+}
+
+/// The animation clock every marquee shares: process start. A shared start
+/// means relayouts never reset the scroll position mid-flight. `main` calls
+/// [`init_marquee_clock`] first thing so screenshots taken after a settle
+/// delay still show elapsed time.
+pub fn init_marquee_clock() {
+    let _ = marquee_clock_start();
+}
+
+fn marquee_clock_start() -> Instant {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+/// Current scroll offset (dx, dy) of a marquee's content, in pixels. Positive
+/// dx moves the content right, positive dy moves it down. Pure function of
+/// wall-clock time so every frame is deterministic across relayouts.
+pub fn marquee_offset(m: &MarqueeState, now: Instant) -> (f32, f32) {
+    let elapsed_ms =
+        now.duration_since(marquee_clock_start()).as_secs_f64().max(0.0) * 1000.0;
+    let move_ms = (m.travel / m.px_per_ms) as f64;
+    let cycle_ms = move_ms + m.hold_ms as f64;
+    // Fractional number of cycles completed since the clock started.
+    let total = if cycle_ms <= 0.0 { 0.0 } else { elapsed_ms / cycle_ms };
+    let finished = m.loops.map(|n| total >= n as f64).unwrap_or(false);
+    // Progress (0..1) of the active pass; 1.0 while paused at the end of a
+    // pass, or forever once a finite loop count is exhausted.
+    let p = if finished || move_ms <= 0.0 {
+        1.0f32
+    } else {
+        let in_cycle_ms = (total - total.floor()) * cycle_ms;
+        ((in_cycle_ms / move_ms) as f32).clamp(0.0, 1.0)
+    };
+    let horizontal = matches!(m.direction, MarqueeDirection::Left | MarqueeDirection::Right);
+    let (box_dim, content_dim) =
+        if horizontal { (m.box_w, m.content_w) } else { (m.box_h, m.content_h) };
+    // Offset of the content's leading edge relative to the box's content
+    // origin: 0 is the natural (laid out) position.
+    let offset = match (m.behavior, m.direction) {
+        // Scroll: enter from the start edge, run across, exit at the far edge.
+        (MarqueeBehavior::Scroll, MarqueeDirection::Left)
+        | (MarqueeBehavior::Scroll, MarqueeDirection::Up) => box_dim - p * m.travel,
+        (MarqueeBehavior::Scroll, MarqueeDirection::Right)
+        | (MarqueeBehavior::Scroll, MarqueeDirection::Down) => p * m.travel - content_dim,
+        // Slide: enter from the start edge, then stop at the natural position.
+        (MarqueeBehavior::Slide, MarqueeDirection::Left)
+        | (MarqueeBehavior::Slide, MarqueeDirection::Up) => box_dim * (1.0 - p),
+        (MarqueeBehavior::Slide, MarqueeDirection::Right)
+        | (MarqueeBehavior::Slide, MarqueeDirection::Down) => -box_dim * (1.0 - p),
+        // Alternate: bounce between the two edges, never leaving the box.
+        (MarqueeBehavior::Alternate, _) => {
+            let tri = 1.0 - (2.0 * p - 1.0).abs();
+            let span = (content_dim - box_dim).max(0.0).max((box_dim - content_dim).max(0.0));
+            span * tri
+        }
+    };
+    if horizontal { (offset, 0.0) } else { (0.0, offset) }
 }
 
 /// Clamp this box's stored scroll offset to its content extent.

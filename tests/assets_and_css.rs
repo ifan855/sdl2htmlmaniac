@@ -18,6 +18,13 @@ fn find<'a>(
     root: &'a sdl2htmlmaniac::layout::LayoutBox,
     id: &str,
 ) -> &'a sdl2htmlmaniac::layout::LayoutBox {
+    find_opt(root, id).unwrap_or_else(|| panic!("element '{}' not laid out", id))
+}
+
+fn find_opt<'a>(
+    root: &'a sdl2htmlmaniac::layout::LayoutBox,
+    id: &str,
+) -> Option<&'a sdl2htmlmaniac::layout::LayoutBox> {
     fn walk<'a>(
         b: &'a sdl2htmlmaniac::layout::LayoutBox,
         id: &str,
@@ -27,7 +34,7 @@ fn find<'a>(
         }
         b.children.iter().find_map(|c| walk(c, id))
     }
-    walk(root, id).expect("element with id not laid out")
+    walk(root, id)
 }
 
 #[test]
@@ -41,13 +48,16 @@ fn ua_stylesheet_gives_semantic_defaults() {
          </body>",
         "",
     );
-    assert_eq!(find(&root, "h").style.font_size, Length::Em(2.0));
+    // `font-size: 2em` from the UA sheet resolves against the parent's font
+    // size during the cascade (16px root), so the computed value is 32px.
+    assert_eq!(find(&root, "h").style.font_size, Length::Px(32.0));
     assert_eq!(find(&root, "ul").style.list_style_type, "disc");
     assert_eq!(find(&root, "li").style.display, Display::ListItem);
     assert!(find(&root, "li").list_marker.is_some());
     assert_eq!(find(&root, "t").style.display, Display::Table);
     assert_eq!(find(&root, "c").style.display, Display::TableCell);
-    assert_eq!(find(&root, "hidden").style.display, Display::None);
+    // `display: none` removes the box from the tree entirely.
+    assert!(find_opt(&root, "hidden").is_none());
 }
 
 #[test]

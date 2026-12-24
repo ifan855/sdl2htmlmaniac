@@ -1183,14 +1183,15 @@ pub fn parse_declaration_value(s: &str) -> DeclarationValue {
         }
     }
 
+    // Length (single) — checked before Time so the unitless zero in mixed
+    // value lists (shadows) stays a length and round-trips as "0px".
+    if let Some(len) = Length::parse(s) {
+        return DeclarationValue::Length(len);
+    }
+
     // Time
     if let Some(time) = Time::parse(s) {
         return DeclarationValue::Time(time);
-    }
-
-    // Length (single)
-    if let Some(len) = Length::parse(s) {
-        return DeclarationValue::Length(len);
     }
 
     // Number

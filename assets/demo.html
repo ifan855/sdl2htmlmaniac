@@ -499,6 +499,34 @@
         animation: hue 3s ease-in-out infinite alternate;
     }
 
+    /* --------------------------- <marquee> ---------------------------- */
+    .mq-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 18px;
+        margin-top: 18px;
+    }
+
+    .mq-card {
+        padding: 16px 18px 18px 18px;
+        border-radius: 14px;
+        border: 1px solid var(--line);
+        background-color: var(--panel);
+    }
+
+    .mq-card h4 { margin: 0 0 10px 0; font-size: 14px; color: #b9c7e6; letter-spacing: 0.4px; }
+
+    marquee {
+        border-radius: 8px;
+        background-color: #0b1223;
+        color: #cfe0ff;
+        border: 1px solid var(--line);
+    }
+
+    marquee.accent { background: linear-gradient(90deg, #24346e, #4d2a63); color: #ffe2f0; font-weight: bold; }
+
+    .mq-vertical { height: 26px; }
+
     @keyframes hue {
         from { background-color: #6c8cff; }
         to   { background-color: #ff9cc4; }
@@ -920,6 +948,21 @@
                 <div class="bar-fill"></div>
             </div>
             <div class="hue">@keyframes</div>
+        </div>
+
+        <div class="mq-row">
+            <div class="mq-card">
+                <h4>&lt;marquee&gt; &middot; default scroll + alternate</h4>
+                <marquee>Classic left-scrolling marquee text, rendered natively by the engine.</marquee>
+                <div style="height: 8px;"></div>
+                <marquee behavior="alternate">Bouncing back and forth between the two edges.</marquee>
+            </div>
+            <div class="mq-card">
+                <h4>&lt;marquee&gt; &middot; directions &amp; styling</h4>
+                <marquee direction="right" class="accent">Entering from the left and exiting on the right.</marquee>
+                <div style="height: 8px;"></div>
+                <marquee direction="up" class="mq-vertical">Vertical scrolling, moving up.</marquee>
+            </div>
         </div>
     </section>
 

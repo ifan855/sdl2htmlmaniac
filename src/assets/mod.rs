@@ -344,8 +344,6 @@ pub fn render_gradient(css: &str, width: u32, height: u32) -> Option<Rc<DecodedI
     let (dx, dy) = (rad.sin(), -rad.cos());
     let cx = w as f32 / 2.0;
     let cy = h as f32 / 2.0;
-    let diag = ((w as f32).powi(2) + (h as f32).powi(2)).sqrt();
-    let denom = (dx.abs() * w as f32 + dy.abs() * h as f32).max(1.0);
 
     for y in 0..h {
         for x in 0..w {
@@ -354,7 +352,14 @@ pub fn render_gradient(css: &str, width: u32, height: u32) -> Option<Rc<DecodedI
                 let ny = (y as f32 - cy) / cy.max(1.0);
                 (nx * nx + ny * ny).sqrt().min(1.0)
             } else {
-                let proj = ((x as f32 - cx) * dx + (y as f32 - cy) * dy) / denom + 0.5;
+                // Map pixel indices across the full 0..1 range corner to
+                // corner (first pixel at 0, last at 1), then project onto the
+                // gradient direction. Sampling at pixel CENTERS shrank the
+                // effective range to 1/(2n) .. 1 - 1/(2n), so end stops
+                // never reached their exact colors.
+                let nx = if w > 1 { x as f32 / (w - 1) as f32 } else { 0.5 };
+                let ny = if h > 1 { y as f32 / (h - 1) as f32 } else { 0.5 };
+                let proj = (nx - 0.5) * dx + (ny - 0.5) * dy + 0.5;
                 proj.clamp(0.0, 1.0)
             };
             let c = sample_stops(&stops, t);
@@ -365,7 +370,7 @@ pub fn render_gradient(css: &str, width: u32, height: u32) -> Option<Rc<DecodedI
             rgba[idx + 3] = (c.a * 255.0) as u8;
         }
     }
-    let _ = diag;
+    let _ = (cx, cy);
     DecodedImage::from_rgba(w, h, rgba).map(Rc::new)
 }
 

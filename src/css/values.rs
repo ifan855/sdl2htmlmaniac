@@ -545,9 +545,12 @@ pub enum TimeUnit {
 impl Time {
     pub fn parse(s: &str) -> Option<Time> {
         let s = s.trim().to_lowercase();
-        if s == "0" {
-            // Unitless zero is valid CSS for times.
-            return Some(Time(0.0, TimeUnit::Ms));
+        // No unitless zero here: CSS <time> requires a unit, and accepting
+        // bare "0" made every zero in a mixed value list (text-shadow,
+        // box-shadow) parse as a time, serialise back as "0ms" and then
+        // fail length re-parsing downstream.
+        if !s.ends_with("ms") && !s.ends_with('s') {
+            return None;
         }
         if let Some(num) = s.strip_suffix("ms") {
             num.trim()
@@ -903,8 +906,12 @@ mod tests {
     fn time_parse() {
         assert_eq!(Time::parse("500ms").map(|t| t.to_ms()), Some(500.0));
         assert_eq!(Time::parse("1.5s").map(|t| t.to_ms()), Some(1500.0));
-        // Unitless zero is valid CSS.
-        assert_eq!(Time::parse("0").map(|t| t.to_ms()), Some(0.0));
+        assert_eq!(Time::parse("0s").map(|t| t.to_ms()), Some(0.0));
+        assert_eq!(Time::parse("0ms").map(|t| t.to_ms()), Some(0.0));
+        // CSS <time> requires a unit. Accepting bare "0" made every zero in
+        // mixed value lists (shadows) parse as a time and serialise as
+        // "0ms", which then failed length re-parsing downstream.
+        assert_eq!(Time::parse("0"), None);
         assert_eq!(Time::parse("banana"), None);
     }
 

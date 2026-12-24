@@ -88,7 +88,13 @@ pub(crate) fn replaced_content(
                     intrinsic = Some((img.width as f32, img.height as f32));
                 }
             }
-            let text = if image.is_none() {
+            // Missing or undecodable image: render a visible placeholder box
+            // (like a browser's broken-image frame) and keep the alt text.
+            let image = match image {
+                Some(img) => Some(img),
+                None => Some(Rc::new(DecodedImage::solid(2, 2, Color::rgb(238, 238, 238)))),
+            };
+            let text = if chosen.is_none() {
                 html::get_attribute(element, "alt")
             } else {
                 None
@@ -121,9 +127,17 @@ pub(crate) fn replaced_content(
                     .find(|c| html::tag_name(c).as_deref() == Some("source"))
                     .and_then(|c| html::get_attribute(&c, "src"))
             });
+            // Opening the player at layout time (not first paint) mirrors how
+            // browsers begin loading video data as soon as the element is in
+            // the document — a poster or first frame is then already decoded
+            // when painting starts.
+            let player_size = src
+                .as_deref()
+                .and_then(|s| assets.video_intrinsic_size(s))
+                .map(|(w, h)| (w as f32, h as f32));
             let intrinsic = attr_size(element)
                 .or_else(|| src.as_deref().and_then(|s| assets.intrinsic_size(s)).map(|(w, h)| (w as f32, h as f32)))
-                .or_else(|| src.as_deref().and_then(|s| assets.video_intrinsic_size(s)).map(|(w, h)| (w as f32, h as f32)))
+                .or(player_size)
                 .unwrap_or((300.0, 150.0));
             // Poster image is used until a video frame is produced.
             let image = html::get_attribute(element, "poster")

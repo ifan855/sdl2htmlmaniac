@@ -31,6 +31,11 @@ struct Flow<'a> {
     element_index: usize,
     /// Out-of-flow float boxes (left/right) the current band must flow around.
     floats: Vec<FloatBox>,
+    /// True while laying out the inside of a shrink-to-fit box (inline-block
+    /// with `width: auto`, auto-width abs-pos). Such a box hugs its content,
+    /// so inner `text-align` has no slack to distribute: lines must start at
+    /// the content edge or the box measures wider than its text.
+    shrink_wrap: bool,
 }
 
 /// A `float` box: the horizontal band it occupies.
@@ -117,6 +122,7 @@ pub(crate) fn layout_inline_flow(
     parent_style: &ComputedStyle,
     parent_vars: &CssVariables,
     abspos_containing: PixelRect,
+    shrink_wrap: bool,
 ) -> (Vec<LayoutBox>, f32) {
     let font_px = parent_font_px(parent_style, ctx, content_rect.width());
     // Multi-column containers: children are laid out at column width and then
@@ -146,6 +152,7 @@ pub(crate) fn layout_inline_flow(
         line_height: super::line_height_px(parent_style, font_px),
         element_index: 0,
         floats: Vec::new(),
+        shrink_wrap,
     };
     place_pseudo(element, "before", &mut flow);
     process_children(&html::children(element), &mut flow);
@@ -234,6 +241,7 @@ fn pseudo_layout_box(element: &Handle, pseudo: &str, flow: &mut Flow) -> Option<
     if !text.is_empty() {
         b.text_run = Some(text);
     }
+    b.pseudo = Some(pseudo.to_string());
     Some(b)
 }
 
@@ -285,7 +293,11 @@ fn flush_line(flow: &mut Flow) {
 
     // Right-to-left writing mirrors the alignment keywords.
     let rtl = flow.parent_style.direction.eq_ignore_ascii_case("rtl");
-    let align = if rtl {
+    let align = if flow.shrink_wrap {
+        // The box hugs its content: there is no extra space to give away,
+        // so alignment must not push the text away from the content edge.
+        TextAlign::Left
+    } else if rtl {
         match flow.parent_style.text_align {
             TextAlign::Left => TextAlign::Right,
             TextAlign::Right => TextAlign::Left,
@@ -294,12 +306,13 @@ fn flush_line(flow: &mut Flow) {
     } else {
         flow.parent_style.text_align
     };
+    let justify_gaps = !flow.shrink_wrap;
     let (mut start_x, gap) = match align {
         TextAlign::Left => (base_x, 0.0),
         TextAlign::Center => (base_x + extra / 2.0, 0.0),
         TextAlign::Right => (base_x + extra, 0.0),
         TextAlign::Justify => {
-            let gaps = flow.line.len().saturating_sub(1);
+            let gaps = if justify_gaps { flow.line.len().saturating_sub(1) } else { 0 };
             (base_x, if gaps > 0 { extra / gaps as f32 } else { 0.0 })
         }
     };
@@ -424,9 +437,14 @@ fn flush_line(flow: &mut Flow) {
         }
         x += if rtl { -(width + gap) } else { width + gap };
     }
+    // Advance by the height this line actually needed — which may be taller
+    // than the parent's own line-height when it holds a tall inline-block
+    // (a 150px inline <svg>, say). Advancing by the reset default instead
+    // made following blocks overlap the tall line.
+    let placed_line_height = flow.line_height;
     flow.line_width = 0.0;
     flow.line_height = super::line_height_px(flow.parent_style, font_px);
-    flow.y += flow.line_height;
+    flow.y += placed_line_height;
 }
 
 /// `margin-left/right: auto` absorbs the leftover space on that side — the way

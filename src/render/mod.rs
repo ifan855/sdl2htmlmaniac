@@ -5,9 +5,11 @@
 
 pub mod font;
 
+use std::collections::HashMap as StdHashMap;
+
 use sdl2::pixels::{Color as SdlColor, PixelFormatEnum};
 use sdl2::rect::Rect as SdlRect;
-use sdl2::render::{BlendMode, Canvas, ClippingRect, TextureCreator};
+use sdl2::render::{BlendMode, Canvas, ClippingRect, Texture, TextureCreator};
 use sdl2::surface::Surface;
 use sdl2::video::{Window, WindowContext};
 
@@ -33,6 +35,9 @@ pub struct Renderer<'a> {
     /// Rasterised text lines reused across frames; without it every line was
     /// re-rasterised and re-uploaded on every frame.
     text_cache: TextCache,
+    /// GPU texture caches: images, masks, gradients, shadows, effect
+    /// composites, backdrop samples and video frames.
+    gpu: GpuCache,
 }
 
 impl<'a> Renderer<'a> {
@@ -43,6 +48,7 @@ impl<'a> Renderer<'a> {
             fonts: FontManager::new(),
             texture_creator,
             text_cache: TextCache::new(),
+            gpu: GpuCache::new(),
         }
     }
 
@@ -66,6 +72,7 @@ impl<'a> Renderer<'a> {
     /// would hand the finished frame to the display and leave the buffer we can
     /// still read in an undefined state on accelerated backends.
     pub fn draw(&mut self, root: &LayoutBox, ctx: &LayoutContext, scroll_y: f32) {
+        self.gpu.next_frame(ctx.frame_epoch);
         let bg = root.style.background_color;
         if bg.a > 0.0 {
             self.canvas.set_draw_color(bg.to_sdl2_color());
@@ -73,9 +80,13 @@ impl<'a> Renderer<'a> {
             self.canvas.set_draw_color(SdlColor::RGB(255, 255, 255));
         }
         self.canvas.clear();
+        // Alpha-blended primitive drawing for the whole frame; individual
+        // paths that need "replace" semantics set BlendMode::None explicitly.
+        self.canvas.set_blend_mode(BlendMode::Blend);
         render_box(
             self.canvas,
             &self.texture_creator,
+            &mut self.gpu,
             &mut self.fonts,
             &mut self.text_cache,
             root,
@@ -113,6 +124,179 @@ impl<'a> Renderer<'a> {
             ));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// GPU texture caches
+// ---------------------------------------------------------------------------
+
+/// A texture detached from its creator's lifetime.
+///
+/// SAFETY (same discipline as `TextCache`): every entry is owned by this
+/// cache, which lives inside the `Renderer` and is dropped before the canvas
+/// it borrows from — a texture never outlives its renderer, and it is only
+/// drawn through that renderer.
+struct OwnedTexture(Texture<'static>);
+
+impl OwnedTexture {
+    fn from_texture(texture: Texture<'_>) -> Self {
+        // SAFETY: see the struct docs.
+        Self(unsafe { std::mem::transmute::<Texture<'_>, Texture<'static>>(texture) })
+    }
+}
+
+/// Key for a scaled / rounded raster image: source identity plus every
+/// parameter that changes the produced pixels.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ImageKey {
+    img: usize,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    fit: u8,
+    radii: [u32; 4],
+    posx: u8,
+    posy: u8,
+}
+
+/// Key for a rounded-rect coverage mask.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MaskKey {
+    w: u32,
+    h: u32,
+    r: [u32; 4],
+}
+
+/// Key for a baked box shadow.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShadowKey {
+    w: u32,
+    h: u32,
+    r: [u32; 4],
+    dx: i32,
+    dy: i32,
+    blur: i32,
+    spread: i32,
+    rgba: [u8; 4],
+    inset: bool,
+}
+
+/// Key for an offscreen effect (filter / clip-path / mask) composite.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct EffectKey {
+    el: usize,
+    w: u32,
+    h: u32,
+    filter: String,
+    clip: String,
+    mask: String,
+    epoch: u64,
+}
+
+/// Key for a cached `backdrop-filter` sample: the backdrop depends on what
+/// was painted before it, so the scroll position is part of the identity.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BackdropKey {
+    el: usize,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    filter: String,
+    epoch: u64,
+    scroll: i32,
+}
+
+/// One `<video>` element's streaming texture (updated in place, never
+/// reallocated while the size is stable).
+struct VideoEntry {
+    texture: Texture<'static>,
+    w: u32,
+    h: u32,
+    /// Identity of the frame last uploaded; skipping no-op uploads keeps
+    /// paused video at a single GPU blit per frame.
+    frame: usize,
+}
+
+/// Per-renderer GPU texture caches.
+///
+/// Everything here exists so the steady-state frame is pure GPU work:
+/// textures are uploaded once on first use (or when their inputs change) and
+/// afterwards composited with single blits. CPU pixel loops only run on
+/// cache misses.
+pub(crate) struct GpuCache {
+    images: StdHashMap<ImageKey, OwnedTexture>,
+    masks: StdHashMap<MaskKey, OwnedTexture>,
+    gradients: StdHashMap<(String, u32, u32), OwnedTexture>,
+    shadows: StdHashMap<ShadowKey, OwnedTexture>,
+    /// Padding margin for each baked shadow texture.
+    shadow_margins: StdHashMap<ShadowKey, i32>,
+    effects: StdHashMap<EffectKey, OwnedTexture>,
+    backdrops: StdHashMap<BackdropKey, OwnedTexture>,
+    videos: StdHashMap<usize, VideoEntry>,
+    /// Document epoch from the app: bumped on every relayout, it separates
+    /// cached effect composites of stale content from current ones.
+    epoch: u64,
+    /// Set when this frame painted content that animates every frame (video,
+    /// marquee). Effect captures containing such content are not cached.
+    animated: bool,
+}
+
+impl Default for GpuCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuCache {
+    pub fn new() -> Self {
+        Self {
+            images: StdHashMap::new(),
+            masks: StdHashMap::new(),
+            gradients: StdHashMap::new(),
+            shadows: StdHashMap::new(),
+            shadow_margins: StdHashMap::new(),
+            effects: StdHashMap::new(),
+            backdrops: StdHashMap::new(),
+            videos: StdHashMap::new(),
+            epoch: 0,
+            animated: false,
+        }
+    }
+
+    /// Start of frame: adopt the document epoch and bound the caches so
+    /// pathological pages (an animation resizing a box every frame, say)
+    /// cannot grow them without limit.
+    pub fn next_frame(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.animated = false;
+        if self.images.len() > 512 {
+            self.images.clear();
+        }
+        if self.masks.len() > 1024 {
+            self.masks.clear();
+        }
+        if self.gradients.len() > 256 {
+            self.gradients.clear();
+        }
+        if self.shadows.len() > 256 {
+            self.shadows.clear();
+            self.shadow_margins.clear();
+        }
+        if self.effects.len() > 128 {
+            self.effects.clear();
+        }
+        if self.backdrops.len() > 64 {
+            self.backdrops.clear();
+        }
+        if self.videos.len() > 16 {
+            self.videos.clear();
+        }
+    }
+
 }
 
 /// Paint the tick/dot of a checked checkbox or radio button.
@@ -279,6 +463,7 @@ fn sticky_shift(layout_box: &LayoutBox, ctx: &LayoutContext, scroll_y: f32) -> f
 fn render_box(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     fonts: &mut FontManager,
     text_cache: &mut TextCache,
     layout_box: &LayoutBox,
@@ -311,28 +496,58 @@ fn render_box(
         return;
     }
 
-    // Transform, subtree opacity, filters, clip-path and masks: render into an
-    // offscreen target, optionally post-process its pixels, then composite.
+    // Transform, subtree opacity, filters, clip-path, masks and blend modes:
+    // render into an offscreen target, optionally post-process its pixels,
+    // then composite with the element's blend mode.
     let has_transform = !matches!(style.transform, Transform::None);
     let has_effects = !style.filter.trim().is_empty()
         || !style.clip_path.trim().is_empty()
         || !style.mask_image.trim().is_empty();
-    if has_transform || opacity < 0.999 || has_effects {
+    let has_blend = !style.mix_blend_mode.trim().is_empty()
+        && !style.mix_blend_mode.eq_ignore_ascii_case("normal");
+    if has_transform || opacity < 0.999 || has_effects || has_blend {
         if canvas.render_target_supported() {
             let rect = layout_box.rect;
             let w = rect.width().ceil().max(1.0) as u32;
             let h = rect.height().ceil().max(1.0) as u32;
+            // Cached composite of a filter/clip-path/mask: while the element,
+            // its size, its effects and the document epoch are unchanged, the
+            // expensive capture + CPU filter + re-upload is skipped and the
+            // frame is a single blit instead.
+            let effect_key = has_effects.then(|| EffectKey {
+                el: std::rc::Rc::as_ptr(&layout_box.element) as usize,
+                w,
+                h,
+                filter: style.filter.trim().to_string(),
+                clip: style.clip_path.trim().to_string(),
+                mask: style.mask_image.trim().to_string(),
+                epoch: gpu.epoch,
+            });
+            if let Some(key) = effect_key.as_ref() {
+                if let Some(entry) = gpu.effects.get_mut(key) {
+                    blit_effect_texture(
+                        canvas, &mut entry.0, layout_box, ctx, ox, oy, opacity, has_blend,
+                    );
+                    return;
+                }
+            }
             if let Ok(mut target) = textures.create_texture_target(PixelFormatEnum::ARGB8888, w, h) {
                 let local_ox = -rect.origin.x;
                 let local_oy = -rect.origin.y;
                 let mut captured: Option<Vec<u8>> = None;
+                let volatile = std::cell::Cell::new(false);
                 let target_result = canvas.with_texture_canvas(&mut target, |tc| {
                     tc.set_draw_color(SdlColor::RGBA(0, 0, 0, 0));
                     tc.clear();
+                    // Alpha blending inside the target too.
+                    tc.set_blend_mode(BlendMode::Blend);
                     render_box_flat(
-                        tc, textures, fonts, text_cache, layout_box, ctx, local_ox, local_oy,
+                        tc, textures, gpu, fonts, text_cache, layout_box, ctx, local_ox, local_oy,
                         scroll_y,
                     );
+                    // Video or marquee content inside the subtree changes every
+                    // frame; its composite must not be served from cache.
+                    volatile.set(gpu.animated);
                     if has_effects {
                         if let Ok(buffer) = tc.read_pixels(
                             Some(SdlRect::new(0, 0, w, h)),
@@ -353,28 +568,32 @@ fn render_box(
                             textures.create_texture_static(PixelFormatEnum::ABGR8888, w, h)
                         {
                             if processed.update(None, &buffer, bw * 4).is_ok() {
-                                let (tx, ty, sx, sy, angle) =
-                                    decompose_transform(style, ctx, layout_box);
-                                let dest_w = (w as f32 * sx).max(1.0) as i32;
-                                let dest_h = (h as f32 * sy).max(1.0) as i32;
-                                let cx_offset = ((w as f32 * (sx - 1.0)) / 2.0) as i32;
-                                let cy_offset = ((h as f32 * (sy - 1.0)) / 2.0) as i32;
-                                let dest = SdlRect::new(
-                                    (rect.origin.x + ox + tx) as i32 - cx_offset,
-                                    (rect.origin.y + oy + ty) as i32 - cy_offset,
-                                    dest_w as u32,
-                                    dest_h as u32,
-                                );
-                                processed.set_blend_mode(blend_mode_for(&style.mix_blend_mode));
-                                if opacity < 0.999 {
-                                    processed.set_alpha_mod(
-                                        (opacity * 255.0).clamp(0.0, 255.0) as u8,
-                                    );
+                                if let Some(key) = effect_key.as_ref() {
+                                    if !volatile.get() {
+                                        // Cache the composite; a later frame with
+                                        // the same element/size/effects/epoch is
+                                        // one blit.
+                                        gpu.effects.insert(
+                                            key.clone(),
+                                            OwnedTexture::from_texture(processed),
+                                        );
+                                        if let Some(entry) = gpu.effects.get_mut(key) {
+                                            blit_effect_texture(
+                                                canvas, &mut entry.0, layout_box, ctx, ox, oy,
+                                                opacity, has_blend,
+                                            );
+                                            return;
+                                        }
+                                    } else {
+                                        // Volatile subtree (video/marquee): blit
+                                        // the freshly processed texture.
+                                        blit_effect_texture(
+                                            canvas, &mut processed, layout_box, ctx, ox, oy,
+                                            opacity, has_blend,
+                                        );
+                                        return;
+                                    }
                                 }
-                                let _ = canvas.copy_ex(
-                                    &processed, None, dest, angle, None, false, false,
-                                );
-                                return;
                             }
                         }
                     }
@@ -389,7 +608,7 @@ fn render_box(
                         dest_w as u32,
                         dest_h as u32,
                     );
-                    target.set_blend_mode(BlendMode::Blend);
+                    target.set_blend_mode(blend_mode_for(&style.mix_blend_mode));
                     if opacity < 0.999 {
                         target.set_alpha_mod((opacity * 255.0).clamp(0.0, 255.0) as u8);
                     }
@@ -403,14 +622,56 @@ fn render_box(
     }
 
     render_box_flat(
-        canvas, textures, fonts, text_cache, layout_box, ctx, ox, oy, scroll_y,
+        canvas, textures, gpu, fonts, text_cache, layout_box, ctx, ox, oy, scroll_y,
     );
+}
+
+/// Blit an offscreen composite (`filter`/`clip-path`/`mask` or the raw
+/// capture) with the element's transform, opacity and blend mode applied.
+#[allow(clippy::too_many_arguments)]
+fn blit_effect_texture(
+    canvas: &mut Canvas<Window>,
+    texture: &mut Texture<'_>,
+    layout_box: &LayoutBox,
+    ctx: &LayoutContext,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+    has_blend: bool,
+) {
+    let style = &layout_box.style;
+    let rect = layout_box.rect;
+    let (w, h) = (rect.width().ceil().max(1.0) as u32, rect.height().ceil().max(1.0) as u32);
+    let (tx, ty, sx, sy, angle) = decompose_transform(style, ctx, layout_box);
+    let dest_w = (w as f32 * sx).max(1.0) as i32;
+    let dest_h = (h as f32 * sy).max(1.0) as i32;
+    let cx_offset = ((w as f32 * (sx - 1.0)) / 2.0) as i32;
+    let cy_offset = ((h as f32 * (sy - 1.0)) / 2.0) as i32;
+    let dest = SdlRect::new(
+        (rect.origin.x + ox + tx) as i32 - cx_offset,
+        (rect.origin.y + oy + ty) as i32 - cy_offset,
+        dest_w as u32,
+        dest_h as u32,
+    );
+    let _ = has_blend;
+    texture.set_blend_mode(if has_blend {
+        blend_mode_for(&style.mix_blend_mode)
+    } else {
+        BlendMode::Blend
+    });
+    if opacity < 0.999 {
+        let _ = texture.set_alpha_mod((opacity * 255.0).clamp(0.0, 255.0) as u8);
+    } else {
+        let _ = texture.set_alpha_mod(255);
+    }
+    let _ = canvas.copy_ex(texture, None, dest, angle, None, false, false);
 }
 
 /// Paint the box without additional transform/opacity compositing.
 fn render_box_flat(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     fonts: &mut FontManager,
     text_cache: &mut TextCache,
     layout_box: &LayoutBox,
@@ -421,6 +682,22 @@ fn render_box_flat(
 ) {
     let style = &layout_box.style;
     let opacity = style.opacity.clamp(0.0, 1.0);
+    // Primitive fills must alpha-blend (semi-transparent backgrounds,
+    // borders and shadows); reset per box in case an effect pass left a
+    // different mode behind.
+    canvas.set_blend_mode(BlendMode::Blend);
+    // `<marquee>` content scrolls: derive this frame's offset from the clock
+    // and translate the children by it (the box itself stays in place).
+    let (mq_dx, mq_dy) = layout_box
+        .marquee
+        .as_ref()
+        .map(|m| crate::layout::marquee_offset(m, std::time::Instant::now()))
+        .unwrap_or((0.0, 0.0));
+    if mq_dx != 0.0 || mq_dy != 0.0 {
+        // The subtree repaints every frame; effect composites containing it
+        // must not be cached.
+        gpu.animated = true;
+    }
     let rect = layout_box.rect;
     // `position: fixed` stays put while the document scrolls; `sticky` is
     // clamped between its static position and its containing block.
@@ -444,17 +721,17 @@ fn render_box_flat(
 
     // `backdrop-filter`: blur/tint whatever is already on screen behind the box.
     if !style.backdrop_filter.trim().is_empty() {
-        paint_backdrop_filter(canvas, textures, layout_box, ctx, sdl_rect);
+        paint_backdrop_filter(canvas, textures, gpu, layout_box, ctx, sdl_rect, scroll_y);
     }
 
     // Box shadow (drawn behind the box).
     if let Some(ref shadow) = style.box_shadow {
-        draw_box_shadow(canvas, sdl_rect, radii, shadow, opacity);
+        draw_box_shadow(canvas, textures, gpu, sdl_rect, radii, shadow, opacity);
     }
 
     // Background and border (with rounded corners).
     paint_background_and_border(
-        canvas, textures, layout_box, ctx, sdl_rect, radii, opacity,
+        canvas, textures, gpu, layout_box, ctx, sdl_rect, radii, opacity,
     );
 
     // Multi-column rules (`column-rule`).
@@ -523,30 +800,29 @@ fn render_box_flat(
         );
         let inner_radii = inset_radii(radii, 0.0);
         draw_fitted_image(
-            canvas, textures, image, dest, &style.object_fit, &style.object_position,
+            canvas, textures, gpu, image, dest, &style.object_fit, &style.object_position,
             inner_radii, opacity, None,
         );
     }
 
     let is_video = html::tag_name(&layout_box.element).as_deref() == Some("video");
-    let frame = if is_video {
-        current_video_frame(
-        &layout_box.element,
-        rect.width().max(1.0) as u32,
-        rect.height().max(1.0) as u32,
-        ctx,
-    )
-    } else { None };
-    if let Some(ref frame) = frame {
+    if is_video {
         let content = layout_box.content_rect(ctx);
         let dest = PixelRect::new(
             crate::layout::PixelPoint::new(content.origin.x + ox, content.origin.y + oy),
             crate::layout::PixelSize::new(content.width(), content.height()),
         );
-        draw_fitted_image(
-            canvas, textures, &frame, dest, &style.object_fit, &style.object_position,
-            inset_radii(radii, 0.0), opacity, None,
-        );
+        if let Some(frame) = current_video_frame(
+            &layout_box.element,
+            content.width().max(1.0) as u32,
+            content.height().max(1.0) as u32,
+            ctx,
+        ) {
+            draw_video_frame(
+                canvas, textures, gpu, &layout_box.element, &frame, dest,
+                &style.object_fit, &style.object_position, inset_radii(radii, 0.0), opacity,
+            );
+        }
     }
 
     // Generated content (::before / ::after), form-control values and any
@@ -576,7 +852,13 @@ fn render_box_flat(
     // Fallback for boxes whose text never became an anonymous inline run.
     // Only paint it when the box has no children at all, otherwise the text
     // belongs to those children and would be drawn twice (over itself).
-    if layout_box.text_run.is_none() && layout_box.children.is_empty() {
+    // Pseudo-element boxes (::before / ::after) never inherit their origin
+    // element's text: a `content: ""` bar would otherwise re-paint the whole
+    // heading wrapped into the bar's narrow width.
+    if layout_box.text_run.is_none()
+        && layout_box.children.is_empty()
+        && layout_box.pseudo.is_none()
+    {
         let text = html::direct_text(&layout_box.element);
         if !text.trim().is_empty() {
             draw_text_run(
@@ -594,8 +876,10 @@ fn render_box_flat(
     let mut children: Vec<&LayoutBox> = layout_box.children.iter().collect();
     children.sort_by_key(|c| c.style.z_index);
 
-    // Children of a scrolled container are translated by its offset.
-    let child_oy = oy - layout_box.scroll_top;
+    // Children of a scrolled container are translated by its offset; a
+    // marquee additionally shifts them by the live scroll animation.
+    let child_ox = ox + mq_dx;
+    let child_oy = oy - layout_box.scroll_top + mq_dy;
     let clip = clip_rect_for_style(style, sdl_rect, ctx, font_px, layout_box);
     let previous_clip = canvas.clip_rect();
     if let Some(clip) = clip {
@@ -604,14 +888,16 @@ fn render_box_flat(
     for child in &children {
         if child.style.z_index < 0 {
             render_box(
-                canvas, textures, fonts, text_cache, child, ctx, ox, child_oy, scroll_y,
+                canvas, textures, gpu, fonts, text_cache, child, ctx, child_ox, child_oy,
+                scroll_y,
             );
         }
     }
     for child in &children {
         if child.style.z_index >= 0 {
             render_box(
-                canvas, textures, fonts, text_cache, child, ctx, ox, child_oy, scroll_y,
+                canvas, textures, gpu, fonts, text_cache, child, ctx, child_ox, child_oy,
+                scroll_y,
             );
         }
     }
@@ -682,20 +968,87 @@ fn rounded_rect_spans(rect: SdlRect, radii: [f32; 4]) -> Vec<(i32, i32, i32)> {
 
 fn fill_rounded(
     canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     rect: SdlRect,
     radii: [f32; 4],
     color: SdlColor,
 ) {
-    canvas.set_draw_color(color);
-    for (y, x1, x2) in rounded_rect_spans(rect, radii) {
-        let _ = canvas.fill_rect(SdlRect::new(x1, y, (x2 - x1).max(0) as u32, 1));
+    if rect.width() == 0 || rect.height() == 0 {
+        return;
     }
+    if !any_positive(radii) {
+        // Square corners: a plain GPU rect fill is all it takes.
+        canvas.set_draw_color(color);
+        let _ = canvas.fill_rect(rect);
+        return;
+    }
+    let key = MaskKey {
+        w: rect.width().max(1),
+        h: rect.height().max(1),
+        r: [
+            radii[0] as u32,
+            radii[1] as u32,
+            radii[2] as u32,
+            radii[3] as u32,
+        ],
+    };
+    // White rounded-rect coverage mask, rendered once and reused for every
+    // tint. Drawing a rounded box becomes a single color-modulated blit.
+    if gpu.masks.get(&key).is_none() {
+        let surface = match make_mask_surface(key.w, key.h, key.r) {
+            Some(s) => s,
+            None => return,
+        };
+        if let Ok(tex) = textures.create_texture_from_surface(&surface) {
+            gpu.masks.insert(key.clone(), OwnedTexture::from_texture(tex));
+        } else {
+            return;
+        }
+    }
+    let Some(entry) = gpu.masks.get_mut(&key) else {
+        return;
+    };
+    let texture = &mut entry.0;
+    texture.set_blend_mode(BlendMode::Blend);
+    texture.set_color_mod(color.r, color.g, color.b);
+    let _ = texture.set_alpha_mod(color.a);
+    let _ = canvas.copy(texture, None, rect);
+    // Restore neutral state for later users of the same mask.
+    texture.set_color_mod(255, 255, 255);
+    texture.set_alpha_mod(255);
+}
+
+/// Build the rounded-rect coverage mask as a white-on-transparent surface.
+fn make_mask_surface(w: u32, h: u32, r: [u32; 4]) -> Option<Surface<'static>> {
+    let mut surface = Surface::new(w, h, PixelFormatEnum::ARGB8888).ok()?;
+    let pitch = surface.pitch() as usize;
+    surface.with_lock_mut(|buf| {
+        let radii_f = [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
+        let rect = SdlRect::new(0, 0, w, h);
+        for (y, x1, x2) in rounded_rect_spans(rect, radii_f) {
+            if y < 0 || y as usize >= h as usize {
+                continue;
+            }
+            for x in x1.max(0)..x2.min(w as i32).max(0) {
+                let idx = y as usize * pitch + x as usize * 4;
+                if idx + 3 < buf.len() {
+                    buf[idx] = 255;     // B
+                    buf[idx + 1] = 255; // G
+                    buf[idx + 2] = 255; // R
+                    buf[idx + 3] = 255; // A
+                }
+            }
+        }
+    });
+    Some(surface)
 }
 
 /// Paint the background color, background image/gradient, and border.
 fn paint_background_and_border(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     layout_box: &LayoutBox,
     ctx: &LayoutContext,
     rect: SdlRect,
@@ -765,22 +1118,22 @@ fn paint_background_and_border(
     };
 
     if !radii_zero && uniform_solid {
-        // Rounded box: paint the border ring, then punch out the padding box.
+        // Rounded box: paint the border ring, then the padding box over it.
         let border = apply_opacity(colors[0], opacity);
-        fill_rounded(canvas, rect, radii, border.to_sdl2_color());
+        fill_rounded(canvas, textures, gpu, rect, radii, border.to_sdl2_color());
         if bg_color.a > 0.0 {
-            fill_rounded(canvas, inner, inner_radii, bg_color.to_sdl2_color());
+            fill_rounded(canvas, textures, gpu, inner, inner_radii, bg_color.to_sdl2_color());
         }
-        paint_background_image(canvas, textures, layout_box, ctx, inner, inner_radii, opacity);
+        paint_background_image(canvas, textures, gpu, layout_box, ctx, inner, inner_radii, opacity);
         return;
     }
 
     // Square corners, or per-side / dashed borders: background first, then
     // each edge painted independently.
     if bg_color.a > 0.0 {
-        fill_rounded(canvas, bg_rect, bg_radii, bg_color.to_sdl2_color());
+        fill_rounded(canvas, textures, gpu, bg_rect, bg_radii, bg_color.to_sdl2_color());
     }
-    paint_background_image(canvas, textures, layout_box, ctx, inner, inner_radii, opacity);
+    paint_background_image(canvas, textures, gpu, layout_box, ctx, inner, inner_radii, opacity);
     if has_border {
         paint_border_sides(canvas, rect, widths, styles, colors, opacity);
     }
@@ -927,6 +1280,7 @@ fn any_positive(r: [f32; 4]) -> bool {
 fn paint_background_image(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     layout_box: &LayoutBox,
     ctx: &LayoutContext,
     area: SdlRect,
@@ -935,12 +1289,29 @@ fn paint_background_image(
 ) -> Option<()> {
     let style = &layout_box.style;
     let value = style.background_image.as_deref()?;
-    let box_size = PixelRect::new(
-        crate::layout::PixelPoint::new(area.x() as f32, area.y() as f32),
-        crate::layout::PixelSize::new(area.width() as f32, area.height() as f32),
-    );
     let base: std::rc::Rc<DecodedImage> = if value.contains("gradient(") {
-        render_gradient(value, area.width().max(1), area.height().max(1))?
+        // Gradients are cached as textures: rasterising the stops for every
+        // tile on every frame was pure CPU churn. A gradient's intrinsic
+        // size is the painting area, so one blit covers it.
+        let gkey = (value.to_string(), area.width().max(1), area.height().max(1));
+        if gpu.gradients.get(&gkey).is_none() {
+            let img = render_gradient(value, gkey.1, gkey.2)?;
+            let surface = surface_from_image(&img);
+            if let Ok(tex) = textures.create_texture_from_surface(&surface) {
+                gpu.gradients
+                    .insert(gkey.clone(), OwnedTexture::from_texture(tex));
+            } else {
+                return None;
+            }
+        }
+        let entry = gpu.gradients.get_mut(&gkey)?;
+        entry.0.set_blend_mode(BlendMode::Blend);
+        let _ = entry.0.set_alpha_mod((opacity.clamp(0.0, 1.0) * 255.0) as u8);
+        let prev_clip = canvas.clip_rect();
+        canvas.set_clip_rect(intersect_clip(prev_clip, area));
+        let _ = canvas.copy(&entry.0, None, area);
+        canvas.set_clip_rect(prev_clip);
+        return Some(());
     } else {
         layout_box.background_image.clone().or_else(|| {
             extract_urls(value)
@@ -954,15 +1325,14 @@ fn paint_background_image(
     if tile_w <= 0.0 || tile_h <= 0.0 {
         return None;
     }
-    let mut scaled: std::rc::Rc<DecodedImage> = base;
-    if (tile_w - area.width() as f32).abs() > 1.0
-        || (tile_h - area.height() as f32).abs() > 1.0
-        || (tile_w as u32 != scaled.width || tile_h as u32 != scaled.height)
-    {
-        scaled = std::rc::Rc::new(scale_image(&scaled, tile_w.max(1.0) as u32, tile_h.max(1.0) as u32));
-    }
 
-    let (pos_x, pos_y) = background_position(style, area.width() as f32, area.height() as f32, tile_w, tile_h);
+    let (pos_x, pos_y) = background_position(
+        style,
+        area.width() as f32,
+        area.height() as f32,
+        tile_w,
+        tile_h,
+    );
     let repeat = style.background_repeat.to_lowercase();
     let rep_x = repeat.contains("repeat") && !repeat.contains("no-repeat");
     let rep_y = rep_x;
@@ -988,15 +1358,14 @@ fn paint_background_image(
 
     let prev_clip = canvas.clip_rect();
     canvas.set_clip_rect(intersect_clip(prev_clip, area));
-    let _ = box_size;
-    for y in ys {
+    for y in &ys {
         for x in &xs {
             let dst = PixelRect::new(
-                crate::layout::PixelPoint::new(*x as f32, y as f32),
+                crate::layout::PixelPoint::new(*x as f32, *y as f32),
                 crate::layout::PixelSize::new(tile_w, tile_h),
             );
             draw_fitted_image(
-                canvas, textures, &scaled, dst, "fill", "center", radii, opacity, Some(area),
+                canvas, textures, gpu, &base, dst, "fill", "center", radii, opacity, Some(area),
             );
         }
     }
@@ -1065,35 +1434,222 @@ fn background_position(
     (x, y)
 }
 
-/// Approximate `box-shadow` with layered, slightly expanded rounded rects.
+/// One baked `box-shadow`: layered rounded rects composited on the CPU the
+/// first time this exact shadow is seen, then a single GPU blit forever
+/// after. `inset` shadows are drawn as rings inside the box.
+#[allow(clippy::too_many_arguments)]
 fn draw_box_shadow(
     canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     rect: SdlRect,
     radii: [f32; 4],
     shadow: &str,
     opacity: f32,
 ) {
     let mut parts = shadow.split_whitespace();
+    let inset = matches!(parts.clone().next(), Some("inset"));
+    if inset {
+        parts.next();
+    }
     let num = |s: Option<&str>| s.and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
     let off_x = num(parts.next()).unwrap_or(0.0);
     let off_y = num(parts.next()).unwrap_or(0.0);
     let blur = num(parts.next()).unwrap_or(0.0).max(0.0);
-    let spread = num(parts.next()).unwrap_or(0.0);
-    let color = parts
-        .fold(String::new(), |mut acc, s| { acc.push_str(s); acc });
-    let color = Color::parse(&color).unwrap_or(Color::rgba(0, 0, 0, 0.5));
-    let steps = ((blur / 3.0).ceil() as i32).clamp(1, 12);
-    for i in (0..steps).rev() {
-        let expand = spread + blur * (i as f32 / steps as f32);
-        let sr = SdlRect::new(
-            rect.x() + (off_x - expand) as i32,
-            rect.y() + (off_y - expand) as i32,
-            (rect.width() as f32 + expand * 2.0).max(1.0) as u32,
-            (rect.height() as f32 + expand * 2.0).max(1.0) as u32,
-        );
-        let a = color.a * opacity * (0.65 / steps as f32);
-        let c = Color::rgba(color.r, color.g, color.b, a.clamp(0.0, 1.0));
-        fill_rounded(canvas, sr, radii.map(|r| r + expand.max(0.0)), c.to_sdl2_color());
+    let mut spread = num(parts.next()).unwrap_or(0.0);
+    if inset {
+        // The demo authors inset rings with `0 0 0 2px` style values, where
+        // the blur slot actually carries the ring width; treat blur as
+        // spread for crisp rings (the classic look) and keep the soft
+        // layering for larger blurs.
+        if blur > 0.0 && off_x == 0.0 && off_y == 0.0 && spread == 0.0 {
+            spread = blur;
+        }
+    }
+    let color = parts.fold(String::new(), |mut acc, s| {
+        acc.push_str(s);
+        acc.push(' ');
+        acc
+    });
+    let color = Color::parse(color.trim()).unwrap_or(Color::rgba(0, 0, 0, 0.5));
+    let key = ShadowKey {
+        w: rect.width().max(1),
+        h: rect.height().max(1),
+        r: [
+            radii[0] as u32,
+            radii[1] as u32,
+            radii[2] as u32,
+            radii[3] as u32,
+        ],
+        dx: off_x as i32,
+        dy: off_y as i32,
+        blur: blur as i32,
+        spread: spread as i32,
+        rgba: [color.r, color.g, color.b, (color.a * 255.0) as u8],
+        inset,
+    };
+    if gpu.shadows.get(&key).is_none() {
+        let (surface, margin) = match bake_shadow_surface(&key) {
+            Some(v) => v,
+            None => return,
+        };
+        if let Ok(tex) = textures.create_texture_from_surface(&surface) {
+            gpu.shadows.insert(key.clone(), OwnedTexture::from_texture(tex));
+            gpu.shadow_margins.insert(key.clone(), margin);
+        } else {
+            return;
+        }
+    }
+    let margin = match gpu.shadow_margins.get(&key) {
+        Some(m) => *m,
+        None => return,
+    };
+    let Some(entry) = gpu.shadows.get_mut(&key) else {
+        return;
+    };
+    let texture = &mut entry.0;
+    texture.set_blend_mode(BlendMode::Blend);
+    let _ = texture.set_alpha_mod((opacity.clamp(0.0, 1.0) * 255.0) as u8);
+    let dest = if inset {
+        SdlRect::new(
+            rect.x(),
+            rect.y(),
+            rect.width().max(1),
+            rect.height().max(1),
+        )
+    } else {
+        SdlRect::new(
+            rect.x() + key.dx - margin,
+            rect.y() + key.dy - margin,
+            (rect.width() as i32 + 2 * margin).max(1) as u32,
+            (rect.height() as i32 + 2 * margin).max(1) as u32,
+        )
+    };
+    let _ = canvas.copy(texture, None, dest);
+    texture.set_alpha_mod(255);
+}
+
+/// Bake one shadow's layered coverage into a surface. Returns the surface
+/// plus the padding margin used around the box.
+fn bake_shadow_surface(key: &ShadowKey) -> Option<(Surface<'static>, i32)> {
+    let (r, g, b, a) = (
+        key.rgba[0],
+        key.rgba[1],
+        key.rgba[2],
+        key.rgba[3] as f32 / 255.0,
+    );
+    let blur = key.blur.max(0) as f32;
+    let spread = key.spread.max(0) as f32;
+    let steps = ((blur.max(spread) / 3.0).ceil() as i32).clamp(1, 12) as f32;
+    let margin = (blur.max(0.0) + spread.max(0.0) + key.dx.abs() as f32 + key.dy.abs() as f32
+        + 4.0) as i32;
+    let w = key.w as usize + 2 * margin as usize;
+    let h = key.h as usize + 2 * margin as usize;
+    let mut cov = vec![0f32; w * h];
+    let radii = [
+        key.r[0] as f32,
+        key.r[1] as f32,
+        key.r[2] as f32,
+        key.r[3] as f32,
+    ];
+    let layer_alpha = a * (0.65 / steps);
+    if key.inset {
+        // Inset: layered rings between the box edge and an inner edge.
+        for i in (0..steps as i32).rev() {
+            let t = spread + blur * (i as f32 / steps);
+            let t = if t <= 0.0 { 1.5 } else { t };
+            let outer = SdlRect::new(
+                margin,
+                margin,
+                key.w.max(1),
+                key.h.max(1),
+            );
+            let inner = SdlRect::new(
+                margin + t as i32,
+                margin + t as i32,
+                key.w.saturating_sub(2 * t as u32).max(1),
+                key.h.saturating_sub(2 * t as u32).max(1),
+            );
+            add_rounded_over(&mut cov, w, outer, radii, layer_alpha);
+            subtract_rounded(&mut cov, w, inner, [
+                (radii[0] - t).max(0.0),
+                (radii[1] - t).max(0.0),
+                (radii[2] - t).max(0.0),
+                (radii[3] - t).max(0.0),
+            ]);
+        }
+    } else {
+        // Outset: layered, gradually smaller rounded rects.
+        for i in (0..steps as i32).rev() {
+            let expand = spread + blur * (i as f32 / steps);
+            let sr = SdlRect::new(
+                margin + key.dx - expand as i32,
+                margin + key.dy - expand as i32,
+                (key.w as f32 + expand * 2.0).max(1.0) as u32,
+                (key.h as f32 + expand * 2.0).max(1.0) as u32,
+            );
+            add_rounded_over(
+                &mut cov,
+                w,
+                sr,
+                radii.map(|v| v + expand.max(0.0)),
+                layer_alpha,
+            );
+        }
+    }
+    // Coverage map -> surface.
+    let mut surface = Surface::new(w as u32, h as u32, PixelFormatEnum::ARGB8888).ok()?;
+    surface.with_lock_mut(|buf| {
+        for (i, c) in cov.iter().enumerate() {
+            let idx = i * 4;
+            if idx + 3 >= buf.len() {
+                break;
+            }
+            buf[idx] = b;
+            buf[idx + 1] = g;
+            buf[idx + 2] = r;
+            buf[idx + 3] = (c.clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    });
+    let _ = a;
+    Some((surface, margin))
+}
+
+/// Composite a rounded rect of uniform alpha onto a coverage map (over).
+fn add_rounded_over(
+    cov: &mut [f32],
+    width: usize,
+    rect: SdlRect,
+    radii: [f32; 4],
+    alpha: f32,
+) {
+    for (y, x1, x2) in rounded_rect_spans(rect, radii) {
+        if y < 0 {
+            continue;
+        }
+        let row = y as usize;
+        for x in x1.max(0)..x2.max(0) {
+            let idx = row * width + x as usize;
+            if let Some(slot) = cov.get_mut(idx) {
+                *slot = *slot + (1.0 - *slot) * alpha;
+            }
+        }
+    }
+}
+
+/// Zero the coverage inside a rounded rect.
+fn subtract_rounded(cov: &mut [f32], width: usize, rect: SdlRect, radii: [f32; 4]) {
+    for (y, x1, x2) in rounded_rect_spans(rect, radii) {
+        if y < 0 {
+            continue;
+        }
+        let row = y as usize;
+        for x in x1.max(0)..x2.max(0) {
+            let idx = row * width + x as usize;
+            if let Some(slot) = cov.get_mut(idx) {
+                *slot = 0.0;
+            }
+        }
     }
 }
 
@@ -1161,10 +1717,18 @@ fn intersect_clip(a: ClippingRect, b: SdlRect) -> ClippingRect {
     a.intersection(b.into())
 }
 
-/// Draw an RGBA bitmap into `dest` honoring `object-fit`, rounded corners and opacity.
+/// Draw an RGBA bitmap into `dest` honoring `object-fit`, rounded corners and
+/// opacity.
+///
+/// The scaled/rounded pixels are produced once per unique (image, crop,
+/// destination size, radii) combination and cached as a GPU texture; repeat
+/// frames — including every frame of an animation repainting the same image —
+/// are a single blit.
+#[allow(clippy::too_many_arguments)]
 fn draw_fitted_image(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     image: &DecodedImage,
     dest: PixelRect,
     object_fit: &str,
@@ -1203,24 +1767,128 @@ fn draw_fitted_image(
         (0.0, 0.0, image.width as f32, image.height as f32)
     };
 
-    let mut surface = match Surface::new(dw, dh, PixelFormatEnum::ARGB8888) {
-        Ok(s) => s,
-        Err(_) => return,
+    // Cache identity: the image contents' address (stable for assets cached
+    // by URL in the AssetStore) plus every draw parameter that changes the
+    // produced pixels.
+    let img_key = ImageKey {
+        img: image as *const DecodedImage as usize,
+        sx: src_x0 as u32,
+        sy: src_y0 as u32,
+        sw: src_w as u32,
+        sh: src_h as u32,
+        dw,
+        dh,
+        fit: match fit.as_str() {
+            "cover" => 1,
+            "contain" => 2,
+            "none" => 3,
+            "scale-down" => 4,
+            _ => 0,
+        },
+        radii: [
+            radii[0] as u32,
+            radii[1] as u32,
+            radii[2] as u32,
+            radii[3] as u32,
+        ],
+        posx: (position_factor(object_position, 0) * 100.0).round() as u8,
+        posy: (position_factor(object_position, 1) * 100.0).round() as u8,
     };
+
+    if gpu.images.get(&img_key).is_none() {
+        let surface = match scale_image_to(
+            image,
+            src_x0,
+            src_y0,
+            src_w,
+            src_h,
+            dw,
+            dh,
+            has_round,
+            mask_rect,
+            radii,
+        ) {
+            Some(s) => s,
+            None => return,
+        };
+        if let Ok(tex) = textures.create_texture_from_surface(&surface) {
+            gpu.images.insert(img_key.clone(), OwnedTexture::from_texture(tex));
+        } else {
+            return;
+        }
+    }
+
+    let prev_clip = canvas.clip_rect();
+    let clip = intersect_clip(prev_clip, mask_rect);
+    canvas.set_clip_rect(clip);
+    if let Some(entry) = gpu.images.get_mut(&img_key) {
+        let texture = &mut entry.0;
+        texture.set_blend_mode(BlendMode::Blend);
+        let _ = texture.set_alpha_mod((opacity.clamp(0.0, 1.0) * 255.0) as u8);
+        let _ = canvas.copy(texture, None, dest_rect);
+        texture.set_alpha_mod(255);
+    }
+    canvas.set_clip_rect(prev_clip);
+}
+
+/// Wrap a [`DecodedImage`] as an ARGB8888 surface for a one-time texture
+/// upload.
+fn surface_from_image(image: &DecodedImage) -> Surface<'static> {
+    let mut surface = Surface::new(
+        image.width.max(1),
+        image.height.max(1),
+        PixelFormatEnum::ARGB8888,
+    )
+    .unwrap_or_else(|_| {
+        Surface::new(1, 1, PixelFormatEnum::ARGB8888).expect("1x1 surface")
+    });
     let pitch = surface.pitch() as usize;
-    let alpha_mod = (opacity * 255.0).clamp(0.0, 255.0) as u32;
+    let _ = surface.with_lock_mut(|buf| {
+        for y in 0..image.height as usize {
+            for x in 0..image.width as usize {
+                let si = (y * image.width as usize + x) * 4;
+                let di = y * pitch + x * 4;
+                if di + 3 < buf.len() && si + 3 < image.rgba.len() {
+                    buf[di] = image.rgba[si + 2];     // B
+                    buf[di + 1] = image.rgba[si + 1]; // G
+                    buf[di + 2] = image.rgba[si];     // R
+                    buf[di + 3] = image.rgba[si + 3]; // A
+                }
+            }
+        }
+    });
+    surface
+}
+
+/// Sample `image` into a `dw x dh` ARGB surface, applying rounded-corner
+/// alpha. Runs once per unique image draw; afterwards the cached texture is
+/// a single GPU blit.
+#[allow(clippy::too_many_arguments)]
+fn scale_image_to(
+    image: &DecodedImage,
+    src_x0: f32,
+    src_y0: f32,
+    src_w: f32,
+    src_h: f32,
+    dw: u32,
+    dh: u32,
+    has_round: bool,
+    mask_rect: SdlRect,
+    radii: [f32; 4],
+) -> Option<Surface<'static>> {
+    let mut surface = Surface::new(dw, dh, PixelFormatEnum::ARGB8888).ok()?;
+    let pitch = surface.pitch() as usize;
     let _ = surface.with_lock_mut(|buf| {
         for y in 0..dh {
             let sy = src_y0 + (y as f32 + 0.5) / dh as f32 * src_h;
             let sy = sy.clamp(0.0, image.height as f32 - 1.0) as usize;
-            let row = dest_rect.y() + y as i32;
+            let row = mask_rect.y() + y as i32;
             for x in 0..dw {
                 let sx = src_x0 + (x as f32 + 0.5) / dw as f32 * src_w;
                 let sx = sx.clamp(0.0, image.width as f32 - 1.0) as usize;
                 let mut a = image.rgba[(sy * image.width as usize + sx) * 4 + 3] as u32;
-                a = (a * alpha_mod) / 255;
                 if has_round {
-                    let abs_x = dest_rect.x() + x as i32;
+                    let abs_x = mask_rect.x() + x as i32;
                     a = (a as f32 * corner_alpha(abs_x, row, mask_rect, radii)) as u32;
                 }
                 let idx = (y as usize) * pitch + (x as usize) * 4;
@@ -1234,16 +1902,7 @@ fn draw_fitted_image(
             }
         }
     });
-
-    let prev_clip = canvas.clip_rect();
-    let clip = intersect_clip(prev_clip, mask_rect);
-    canvas.set_clip_rect(clip);
-    if let Ok(texture) = textures.create_texture_from_surface(&surface) {
-        let mut texture = texture;
-        texture.set_blend_mode(BlendMode::Blend);
-        let _ = canvas.copy(&texture, None, dest_rect);
-    }
-    canvas.set_clip_rect(prev_clip);
+    Some(surface)
 }
 
 /// Resolve one axis of `object-position` / `background-position` to 0..1.
@@ -1309,24 +1968,8 @@ fn corner_alpha(x: i32, y: i32, rect: SdlRect, radii: [f32; 4]) -> f32 {
     ((r - dist) + 0.5).clamp(0.0, 1.0)
 }
 
-/// Nearest-neighbor image scaling (used for `background-size`).
-fn scale_image(image: &DecodedImage, w: u32, h: u32) -> DecodedImage {
-    let mut rgba = vec![0u8; w as usize * h as usize * 4];
-    for y in 0..h {
-        let sy = ((y as f32 + 0.5) / h as f32 * image.height as f32) as usize;
-        let sy = sy.min(image.height as usize - 1);
-        for x in 0..w {
-            let sx = ((x as f32 + 0.5) / w as f32 * image.width as f32) as usize;
-            let sx = sx.min(image.width as usize - 1);
-            let si = (sy * image.width as usize + sx) * 4;
-            let di = (y as usize * w as usize + x as usize) * 4;
-            rgba[di..di + 4].copy_from_slice(&image.rgba[si..si + 4]);
-        }
-    }
-    DecodedImage { width: w, height: h, rgba }
-}
-
 /// Render a line of text with font styling and text-decoration.
+#[allow(clippy::too_many_arguments)]
 fn draw_text_run(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
@@ -1341,17 +1984,40 @@ fn draw_text_run(
     opacity: f32,
     ctx: &LayoutContext,
 ) {
+    draw_text_run_blur(
+        canvas, textures, fonts, text_cache, text, style, max_width, box_height, x, y, opacity,
+        ctx, 0.0,
+    )
+}
+
+/// `draw_text_run` with a baked-in shadow blur radius (0 for regular text).
+#[allow(clippy::too_many_arguments)]
+fn draw_text_run_blur(
+    canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    fonts: &mut FontManager,
+    text_cache: &mut TextCache,
+    text: &str,
+    style: &crate::css::ComputedStyle,
+    max_width: f32,
+    box_height: f32,
+    x: f32,
+    y: f32,
+    opacity: f32,
+    ctx: &LayoutContext,
+    blur: f32,
+) {
     if text.is_empty() || opacity <= 0.0 {
         return;
     }
-    // `text-shadow`: paint offset copies under the real text first.
+    // `text-shadow`: paint offset, blurred copies under the real text first.
     if let Some(ref shadow) = style.text_shadow {
         let mut shadow_style = style.clone();
         shadow_style.text_shadow = None;
         for layer in crate::css::parser::split_top_level(shadow, ',') {
-            let (dx, dy, color) = parse_text_shadow(&layer);
+            let (dx, dy, shadow_blur, color) = parse_text_shadow(&layer);
             shadow_style.color = color;
-            draw_text_run(
+            draw_text_run_blur(
                 canvas,
                 textures,
                 fonts,
@@ -1364,6 +2030,7 @@ fn draw_text_run(
                 y + dy,
                 opacity,
                 ctx,
+                shadow_blur,
             );
         }
     }
@@ -1449,15 +2116,24 @@ fn draw_text_run(
             continue;
         }
         let line_y = y + half_leading + i as f32 * line_height;
-        let key = TextKey::new(
-            line, style, font_size_px, ink_color, letter_spacing, word_spacing,
-        );
+        let key = if blur > 0.0 {
+            TextKey::with_blur(
+                line, style, font_size_px, ink_color, letter_spacing, word_spacing, blur,
+            )
+        } else {
+            TextKey::new(
+                line, style, font_size_px, ink_color, letter_spacing, word_spacing,
+            )
+        };
         // Rasterise + upload only on a miss; repeat frames are a single blit.
         if text_cache.get(&key).is_none() {
             if let Some(face) = fonts.get(&style.font_family, style.font_weight, &style.font_style) {
-                if let Some(surface) = font::render_text_surface(
+                if let Some(mut surface) = font::render_text_surface(
                     face, line, font_size_px, ink_color, letter_spacing, word_spacing,
                 ) {
+                    if blur > 0.5 {
+                        blur_surface(&mut surface, blur);
+                    }
                     text_cache.insert(textures, key.clone(), &surface);
                 }
             }
@@ -1492,10 +2168,11 @@ fn ellipsize_line(line: &mut String, opts: &font::TextOptions, max_width: f32) {
     line.push('…');
 }
 
-/// Parse one `text-shadow` layer into (dx, dy, color). Blur is ignored.
-fn parse_text_shadow(layer: &str) -> (f32, f32, Color) {
+/// Parse one `text-shadow` layer into (dx, dy, blur, color).
+fn parse_text_shadow(layer: &str) -> (f32, f32, f32, Color) {
     let mut dx = 0.0;
     let mut dy = 0.0;
+    let mut blur = 0.0;
     let mut color = Color::rgba(0, 0, 0, 0.35);
     let mut lengths = 0;
     for token in layer.split_whitespace() {
@@ -1513,12 +2190,28 @@ fn parse_text_shadow(layer: &str) -> (f32, f32, Color) {
             match lengths {
                 0 => dx = px,
                 1 => dy = px,
+                2 => blur = px,
                 _ => {}
             }
             lengths += 1;
         }
     }
-    (dx, dy, color)
+    (dx, dy, blur, color)
+}
+
+/// Blur a text surface's alpha in place (an approximate Gaussian via two
+/// box-blur passes). Runs once per rasterised shadow layer, not per frame.
+fn blur_surface(surface: &mut Surface<'_>, blur: f32) {
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let radius = (blur / 2.0).round().clamp(1.0, 24.0) as i32;
+    surface.with_lock_mut(|buf| {
+        box_blur_rgba(buf, w, h, radius);
+        box_blur_rgba(buf, w, h, radius);
+    });
 }
 
 /// Paint one underline / overline / strike-through line honouring
@@ -1723,6 +2416,11 @@ pub fn create_window(
             .map_err(|e| e.to_string())
     };
 
+    // GPU-side scaling quality and batched draw calls for accelerated
+    // backends (both are hints; software backends ignore them).
+    let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
+    let _ = sdl2::hint::set("SDL_RENDER_BATCHING", "1");
+
     // Preferred path: an explicitly accelerated backend (OpenGL / Direct3D /
     // Metal underneath SDL) presenting in step with the display refresh. Vsync
     // is what makes hover transitions look smooth instead of torn and juddery.
@@ -1734,11 +2432,18 @@ pub fn create_window(
         .target_texture()
         .build()
     {
-        Ok(canvas) => return Ok(canvas),
+        Ok(canvas) => {
+            let info = canvas.info();
+            println!(
+                "Renderer backend: {} (hardware accelerated, vsync)",
+                info.name
+            );
+            return Ok(canvas);
+        }
         Err(err) => {
             // `into_canvas` consumed the window, so it has to be rebuilt.
             eprintln!(
-                "note: hardware-accelerated renderer unavailable ({}), using SDL's default backend",
+                "warning: hardware-accelerated renderer unavailable ({}); falling back to SDL's default backend — the page will still render, but all compositing may run on the CPU",
                 err
             );
         }
@@ -1747,11 +2452,19 @@ pub fn create_window(
     // Fallback: whatever backend SDL picks by default, still with
     // `target_texture` for the transform/opacity/effect compositing passes.
     let window = make_window()?;
-    window
+    let canvas = window
         .into_canvas()
         .target_texture()
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let info = canvas.info();
+    let software = info.name.eq_ignore_ascii_case("software");
+    println!(
+        "Renderer backend: {}{}",
+        info.name,
+        if software { " (SOFTWARE FALLBACK — no GPU)" } else { "" }
+    );
+    Ok(canvas)
 }
 
 // ---------------------------------------------------------------------------
@@ -2293,15 +3006,40 @@ fn apply_mask_image(
 }
 
 /// `backdrop-filter`: filter what is already on screen behind the box.
+///
+/// The GPU readback + CPU filter + re-upload ran on every frame; now the
+/// result is cached per element/position/epoch/scroll and re-blitted while
+/// nothing behind the box changes. Anything animated (video, marquee) painted
+/// earlier in the frame disables the cache for that frame.
 fn paint_backdrop_filter(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     layout_box: &LayoutBox,
     ctx: &LayoutContext,
     rect: SdlRect,
+    scroll_y: f32,
 ) {
     if rect.width() == 0 || rect.height() == 0 {
         return;
+    }
+    let key = BackdropKey {
+        el: std::rc::Rc::as_ptr(&layout_box.element) as usize,
+        x: rect.x(),
+        y: rect.y(),
+        w: rect.width(),
+        h: rect.height(),
+        filter: layout_box.style.backdrop_filter.trim().to_string(),
+        epoch: gpu.epoch,
+        scroll: (scroll_y / 8.0) as i32,
+    };
+    let volatile = gpu.animated;
+    if !volatile {
+        if let Some(entry) = gpu.backdrops.get_mut(&key) {
+            entry.0.set_blend_mode(BlendMode::None);
+            let _ = canvas.copy(&entry.0, None, rect);
+            return;
+        }
     }
     let Ok(mut buffer) = canvas.read_pixels(Some(rect), PixelFormatEnum::ABGR8888) else {
         return;
@@ -2322,8 +3060,91 @@ fn paint_backdrop_filter(
         {
             texture.set_blend_mode(BlendMode::None);
             let _ = canvas.copy(&texture, None, rect);
+            if !volatile {
+                gpu.backdrops
+                    .insert(key, OwnedTexture::from_texture(texture));
+            }
         }
     }
+}
+
+/// Paint one `<video>` frame through a per-element streaming texture: the
+/// frame upload is a plain `Texture::update` (no per-frame allocation), and
+/// paused video costs exactly one blit per frame. Rounded corners fall back
+/// to the cached fitted-image path (rare, and then re-baked per frame size).
+#[allow(clippy::too_many_arguments)]
+fn draw_video_frame(
+    canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
+    element: &html::Handle,
+    frame: &DecodedImage,
+    dest: PixelRect,
+    object_fit: &str,
+    object_position: &str,
+    radii: [f32; 4],
+    opacity: f32,
+) {
+    // Video content changes every frame: any enclosing effect composite must
+    // not be served from a stale cache.
+    gpu.animated = true;
+    if any_positive(radii) {
+        draw_fitted_image(
+            canvas, textures, gpu, frame, dest, object_fit, object_position, radii, opacity,
+            None,
+        );
+        return;
+    }
+    let dw = dest.width().ceil().max(1.0) as u32;
+    let dh = dest.height().ceil().max(1.0) as u32;
+    if frame.width != dw || frame.height != dh {
+        // The player renders at the box size; mismatch only when the layout
+        // resized between the frame grab and now — stretch once.
+        draw_fitted_image(
+            canvas, textures, gpu, frame, dest, object_fit, object_position, radii, opacity,
+            None,
+        );
+        return;
+    }
+    let key = std::rc::Rc::as_ptr(element) as usize;
+    let need_new = match gpu.videos.get(&key) {
+        None => true,
+        Some(v) => v.w != dw || v.h != dh,
+    };
+    if need_new {
+        let Ok(texture) = textures.create_texture_streaming(PixelFormatEnum::ABGR8888, dw, dh)
+        else {
+            return;
+        };
+        gpu.videos.insert(
+            key,
+            VideoEntry {
+                // SAFETY: same ownership discipline as TextCache/GpuCache.
+                texture: unsafe {
+                    std::mem::transmute::<Texture<'_>, Texture<'static>>(texture)
+                },
+                w: dw,
+                h: dh,
+                frame: 0,
+            },
+        );
+    }
+    let entry = gpu.videos.get_mut(&key).expect("just inserted");
+    let frame_id = frame as *const DecodedImage as usize;
+    if entry.frame != frame_id {
+        if entry.texture.update(None, &frame.rgba, dw as usize * 4).is_ok() {
+            entry.frame = frame_id;
+        }
+    }
+    let dest_rect = SdlRect::new(
+        dest.origin.x as i32,
+        dest.origin.y as i32,
+        dw,
+        dh,
+    );
+    entry.texture.set_blend_mode(BlendMode::Blend);
+    let _ = entry.texture.set_alpha_mod((opacity.clamp(0.0, 1.0) * 255.0) as u8);
+    let _ = canvas.copy(&entry.texture, None, dest_rect);
 }
 
 /// Draw `column-rule` lines between the columns of a multicol container.

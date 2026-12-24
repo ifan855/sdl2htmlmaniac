@@ -697,6 +697,8 @@ pub struct TextKey {
     letter_spacing_bits: u32,
     word_spacing_bits: u32,
     color: [u8; 4],
+    /// Text-shadow blur radius (px, bits) baked into the raster.
+    blur_bits: u32,
 }
 
 impl TextKey {
@@ -707,6 +709,22 @@ impl TextKey {
         color: crate::css::Color,
         letter_spacing: f32,
         word_spacing: f32,
+    ) -> Self {
+        Self::with_blur(
+            text, style, px_size, color, letter_spacing, word_spacing, 0.0,
+        )
+    }
+
+    /// Key for a rasterised line whose shadow blur is baked in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_blur(
+        text: &str,
+        style: &crate::css::ComputedStyle,
+        px_size: f32,
+        color: crate::css::Color,
+        letter_spacing: f32,
+        word_spacing: f32,
+        blur: f32,
     ) -> Self {
         Self {
             text: text.to_string(),
@@ -722,6 +740,7 @@ impl TextKey {
                 color.b,
                 (color.a.clamp(0.0, 1.0) * 255.0).round() as u8,
             ],
+            blur_bits: blur.max(0.0).to_bits(),
         }
     }
 }

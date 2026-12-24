@@ -26,6 +26,9 @@ const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
 
 fn main() -> Result<()> {
     env_logger::init();
+    // Marquees animate against the process-start clock; pin it before any
+    // settle delays so time really elapses for them.
+    sdl2htmlmaniac::layout::init_marquee_clock();
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -41,6 +44,24 @@ fn main() -> Result<()> {
         .position(|a| a == "--screenshot")
         .and_then(|i| args.get(i + 1))
         .cloned();
+    // --wait-ms <n>: settle time before a screenshot (lets animations and
+    // video players produce a meaningful frame).
+    let wait_ms: u64 = args
+        .iter()
+        .position(|a| a == "--wait-ms")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    // --window <WxH>: initial window size override (e.g. tall windows for
+    // full-page captures).
+    let window_size: Option<(u32, u32)> = args
+        .iter()
+        .position(|a| a == "--window")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        });
 
     let is_demo = args[1] == "--demo";
     let (html_source, base_dir) = if is_demo {
@@ -63,7 +84,9 @@ fn main() -> Result<()> {
     let sdl_context = sdl2::init().map_err(|e| anyhow!("SDL2 init failed: {}", e))?;
     // The demo is a wide showcase page, so give it a window that shows the
     // three-column layout instead of the phone/tablet breakpoint.
-    let (win_w, win_h) = if is_demo { (1180, 820) } else { (800, 600) };
+    let (win_w, win_h) = window_size
+        .or(if is_demo { Some((1180, 820)) } else { Some((800, 600)) })
+        .unwrap_or((800, 600));
     let title = if is_demo {
         "sdl2htmlmaniac — feature tour"
     } else {
@@ -95,6 +118,9 @@ fn main() -> Result<()> {
 
     // Screenshot mode: render one frame to a file and exit.
     if let Some(path) = screenshot_path {
+        if wait_ms > 0 {
+            std::thread::sleep(Duration::from_millis(wait_ms));
+        }
         // Apply a first animation tick so keyframed properties are visible.
         app.tick_animations();
         if app.dirty {
@@ -120,8 +146,9 @@ fn main() -> Result<()> {
     let mut renderer = render::Renderer::new(&mut canvas);
 
     let mut applied_cursor = String::from("default");
-    // SDL keeps a pointer to the active cursor, so it must stay alive.
-    let mut active_cursor: Option<Cursor> = None;
+    // SDL keeps a pointer to the active cursor, so the last one set must
+    // stay alive for the rest of the session.
+    let mut _active_cursor: Option<Cursor> = None;
     let mut running = true;
     while running {
         let frame_start = Instant::now();
@@ -196,7 +223,7 @@ fn main() -> Result<()> {
             applied_cursor = app.cursor_name.clone();
             if let Ok(cursor) = Cursor::from_system(system_cursor(&applied_cursor)) {
                 cursor.set();
-                active_cursor = Some(cursor);
+                _active_cursor = Some(cursor);
             }
         }
 
@@ -381,6 +408,8 @@ impl App {
 
     /// Recompute the layout tree from the DOM and stylesheets.
     fn relayout(&mut self) {
+        // A new document epoch invalidates the renderer's effect caches.
+        self.ctx.frame_epoch += 1;
         self.layout = layout_document(&self.dom.document, &self.stylesheets, &self.ctx);
         // Compute scroll bounds from content.
         let content_bottom = self.layout.rect.max_y();
@@ -407,6 +436,7 @@ impl App {
             if self.started_animations.contains(&key) {
                 continue;
             }
+
             let Some(frames_src) = self.keyframes.get(&animation.name) else {
                 continue;
             };
@@ -990,13 +1020,38 @@ impl App {
         }
     }
 
-    /// Default actions of `<summary>`, `<a href>`, buttons and checkboxes.
+    /// Default actions of `<summary>`, `<a href>`, buttons, checkboxes,
+    /// `<select>` cycling and `<video>` play/pause.
     fn activate_element(&mut self, element: &html::Handle) {
         let element = element.clone();
 
         // Checkboxes and radios toggle without any script.
         if is_checkable(&element) {
             self.toggle_checked(&element);
+        }
+
+        // Clicking a <select> (or anything inside it) cycles to the next
+        // option, which is how a no-JavaScript select control behaves.
+        let mut cursor = Some(element.clone());
+        while let Some(current) = cursor {
+            if html::tag_name(&current).as_deref() == Some("select") {
+                self.cycle_select(&current);
+                self.dispatch_event("change", &current);
+                return;
+            }
+            cursor = html::element_parent_handle(&current);
+        }
+
+        // Clicking a <video> toggles playback (libmpv-backed when available).
+        if html::tag_name(&element).as_deref() == Some("video") {
+            if let Some(src) = html::get_attribute(&element, "src").or_else(|| {
+                html::children(&element)
+                    .into_iter()
+                    .find(|c| html::tag_name(c).as_deref() == Some("source"))
+                    .and_then(|c| html::get_attribute(&c, "src"))
+            }) {
+                self.ctx.assets.borrow_mut().toggle_video(&src);
+            }
         }
 
         // `<label>` forwards activation to the control it labels.
@@ -1540,41 +1595,6 @@ impl App {
             }
         }
         self.ctx.style_overrides = combined;
-    }
-
-    /// Handle a mouse click: hit-test the layout, dispatch registered
-    /// listeners, and run their commands.
-    fn handle_click(&mut self, x: i32, y: i32) {
-        let content_y = y as f32 + self.scroll_y;
-        let Some(target) = pick_box(&self.layout, x as f32, content_y) else {
-            return;
-        };
-        let element = target.element.clone();
-
-        // Clicking a <select> (or anything inside it) cycles to the next option,
-        // which is how a no-JavaScript select control behaves.
-        let mut cursor = Some(element.clone());
-        while let Some(current) = cursor {
-            if html::tag_name(&current).as_deref() == Some("select") {
-                self.cycle_select(&current);
-                self.dispatch_event("change", &current);
-                return;
-            }
-            cursor = html::element_parent_handle(&current);
-        }
-
-        // Clicking a <video> toggles playback (mpv-backed when available).
-        if html::tag_name(&element).as_deref() == Some("video") {
-            if let Some(src) = html::get_attribute(&element, "src").or_else(|| {
-                html::children(&element)
-                    .into_iter()
-                    .find(|c| html::tag_name(c).as_deref() == Some("source"))
-                    .and_then(|c| html::get_attribute(&c, "src"))
-            }) {
-                self.ctx.assets.borrow_mut().toggle_video(&src);
-            }
-        }
-        self.dispatch_event("click", &element);
     }
 
     /// Apply an IPC command to the live document.

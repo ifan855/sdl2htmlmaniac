@@ -709,11 +709,13 @@ pub fn compute_style(
     let mut style = ComputedStyle::default();
     let mut variables = CssVariables::new();
 
-    // Inherit from parent
+    // Inherit from parent. Custom properties also flow into the layout root
+    // (whose parent style is absent): the document element's `:root`
+    // variables must reach the <body> subtree.
     if let Some(ps) = parent_style {
         inherit_style(&mut style, ps);
-        variables.inherit_from(parent_vars);
     }
+    variables.inherit_from(parent_vars);
 
     // The parent's resolved font size, used to resolve em/% font sizes.
     let parent_font_px = parent_style
@@ -927,10 +929,49 @@ pub fn content_text(style: &ComputedStyle, element: &Handle) -> Option<String> {
         {
             // Not rendered as text by this engine.
         } else {
-            out.push_str(&token);
+            out.push_str(&decode_css_escapes(&token));
         }
     }
     Some(out)
+}
+
+/// Decode CSS string escapes: `\2022` (hex, up to six digits, optionally
+/// followed by a space) and `\n`-style character escapes. The demo authors
+/// bullets as `content: "\2022"`, which used to paint the literal
+/// backslash-digit text instead of a bullet glyph.
+fn decode_css_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let mut j = i + 1;
+            let mut hex = String::new();
+            while j < chars.len() && hex.len() < 6 && chars[j].is_ascii_hexdigit() {
+                hex.push(chars[j]);
+                j += 1;
+            }
+            if !hex.is_empty() {
+                if let Some(code) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                {
+                    out.push(code);
+                }
+                // Skip the single whitespace that terminates an escape.
+                if j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            // A non-hex character after the backslash escapes itself.
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn inherit_style(child: &mut ComputedStyle, parent: &ComputedStyle) {
@@ -981,11 +1022,84 @@ pub fn declaration_to_string(value: &DeclarationValue) -> String {
             .map(declaration_to_string)
             .collect::<Vec<_>>()
             .join(" "),
-        DeclarationValue::Transform(t) => format!("{:?}", t),
+        // Transforms and easings must round-trip as CSS text: keyframe and
+        // transition interpolation works on strings, and the old `{:?}`
+        // rendering produced `Rotate(Angle(45.0))` — which the value parser
+        // correctly rejected, freezing transform animations.
+        DeclarationValue::Transform(t) => t.to_css_string(),
         DeclarationValue::Time(t) => format!("{}ms", t.to_ms()),
-        DeclarationValue::Easing(e) => format!("{:?}", e),
+        DeclarationValue::Easing(e) => easing_to_css_string(e),
         DeclarationValue::Variable(v) => format!("var({})", v),
         DeclarationValue::Raw(s) => s.clone(),
+    }
+}
+
+/// Replace every `var(--name)` / `var(--name, fallback)` reference in `raw`
+/// with its resolved value from `vars`. Returns `None` when any reference
+/// cannot be resolved (the declaration then applies nothing, per spec).
+fn substitute_var_refs(raw: &str, vars: &CssVariables) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let bytes: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    let mut unresolved = false;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(&['v', 'a', 'r', '(']) {
+            let start = i + 4;
+            let mut depth = 1i32;
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == '(' {
+                    depth += 1;
+                } else if bytes[j] == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                // Unbalanced: leave the rest untouched.
+                out.extend(&bytes[i..]);
+                break;
+            }
+            let inner: String = bytes[start..j].iter().collect();
+            match vars.resolve(&inner) {
+                Some(value) => out.push_str(&value),
+                None => {
+                    unresolved = true;
+                }
+            }
+            i = j + 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if unresolved {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// CSS text of an easing keyword, matching how it is authored.
+fn easing_to_css_string(e: &crate::css::values::Easing) -> String {
+    use crate::css::values::Easing;
+    match e {
+        Easing::Linear => "linear".into(),
+        Easing::Ease => "ease".into(),
+        Easing::EaseIn => "ease-in".into(),
+        Easing::EaseOut => "ease-out".into(),
+        Easing::EaseInOut => "ease-in-out".into(),
+        Easing::CubicBezier(a, b, c, d) => {
+            format!("cubic-bezier({:.3}, {:.3}, {:.3}, {:.3})", a, b, c, d)
+        }
+        Easing::Steps(n, pos) => match pos {
+            crate::css::values::StepPosition::Start => format!("steps({}, start)", n),
+            crate::css::values::StepPosition::End => format!("steps({}, end)", n),
+            crate::css::values::StepPosition::Neither => format!("steps({})", n),
+        },
     }
 }
 
@@ -1022,19 +1136,22 @@ fn apply_declaration(
     parent_font_px: f32,
     root_font_size: f32,
 ) {
-    let value = &decl.value;
-
-    // Resolve CSS variable references
-    let resolved;
-    let value = if let DeclarationValue::Variable(var_ref) = value {
-        if let Some(resolved_str) = vars.resolve(var_ref) {
-            resolved = parse_declaration_value_from_str(&resolved_str);
-            &resolved
+    // Resolve CSS variable references, including `var(...)` nested anywhere
+    // inside the value (gradient stop lists, calc(), shadows, ...).
+    let substituted;
+    let value = {
+        let raw = declaration_to_string(&decl.value);
+        if raw.contains("var(") {
+            match substitute_var_refs(&raw, vars) {
+                Some(sub) => {
+                    substituted = parse_declaration_value_from_str(&sub);
+                    &substituted
+                }
+                None => return, // unresolved variable: the declaration is invalid
+            }
         } else {
-            return; // Variable not found, skip
+            &decl.value
         }
-    } else {
-        value
     };
 
     match decl.property.as_str() {
@@ -3202,6 +3319,7 @@ mod tests {
     fn style_for(html: &str, css: &str) -> (ComputedStyle, markup5ever_rcdom::Handle) {
         let dom = crate::html::parse_html(html);
         let sheet = StyleSheet::parse(css);
+        let sheets = std::slice::from_ref(&sheet);
         let body = crate::html::find_first_by_tag(&dom.document, "body").unwrap();
         let children: Vec<Handle> = crate::html::children(&body)
             .into_iter()
@@ -3209,11 +3327,40 @@ mod tests {
             .collect();
         let target = children[0].clone();
         let overrides = HashMap::new();
-        let (style, _) = compute_style(
-            &target,
-            std::slice::from_ref(&sheet),
+        // Walk the variable chain the way `layout_document` does: html (the
+        // `:root` rules) -> body -> target, so custom properties defined on
+        // the document element resolve for descendants.
+        let html_el = crate::html::find_first_by_tag(&dom.document, "html")
+            .unwrap_or_else(|| dom.document.clone());
+        let html_siblings: Vec<Handle> = crate::html::children(&dom.document)
+            .into_iter()
+            .filter(crate::html::is_element)
+            .collect();
+        let (_, root_vars) = compute_style(
+            &html_el,
+            sheets,
             None,
             &CssVariables::new(),
+            0,
+            &html_siblings,
+            16.0,
+            &overrides,
+        );
+        let (_, body_vars) = compute_style(
+            &body,
+            sheets,
+            None,
+            &root_vars,
+            0,
+            &html_siblings,
+            16.0,
+            &overrides,
+        );
+        let (style, _) = compute_style(
+            &target,
+            sheets,
+            None,
+            &body_vars,
             0,
             &children,
             16.0,
@@ -3468,7 +3615,7 @@ pub fn ua_stylesheet() -> &'static str {
     th, td { display: table-cell; padding: 2px 6px; }
     th { font-weight: bold; text-align: center; }
     a, abbr, acronym, b, bdi, bdo, big, cite, code, data, del, dfn, em, i,
-    kbd, mark, q, rp, rt, ruby, s, samp, small, span, strong, sub, sup,
+    ins, kbd, mark, q, rp, rt, ruby, s, samp, small, span, strong, sub, sup,
     time, tt, u, var, wbr, br { display: inline; }
     img, svg, video, canvas, iframe, embed, object { display: inline-block; }
     video { background-color: #000000; }
@@ -3516,6 +3663,7 @@ pub fn ua_stylesheet() -> &'static str {
     input[type="radio"] { border-radius: 50%; }
     textarea { white-space: pre-wrap; }
     iframe { border: 2px inset #808080; }
+    marquee { display: block; overflow: hidden; white-space: nowrap; }
     "#
 }
 
