@@ -483,7 +483,7 @@ fn render_box(
             let y = rect.origin.y + oy;
             draw_text_run(
                 canvas, textures, fonts, text_cache, text, style, rect.width(), rect.height(),
-                x, y, 1.0, ctx,
+                x, y, 1.0, ctx, true,
             );
         }
         return;
@@ -788,6 +788,7 @@ fn render_box_flat(
         draw_text_run(
             canvas, textures, fonts, text_cache, marker, style, 30.0,
             rect.height().max(font_px * 1.2), marker_x, content.origin.y + oy, opacity, ctx,
+            false,
         );
     }
 
@@ -846,6 +847,7 @@ fn render_box_flat(
             content.origin.y + oy,
             opacity,
             ctx,
+            false,
         );
     }
 
@@ -868,6 +870,7 @@ fn render_box_flat(
                 layout_box.content_rect(ctx).origin.x + ox,
                 layout_box.content_rect(ctx).origin.y + oy,
                 opacity, ctx,
+                false,
             );
         }
     }
@@ -1970,6 +1973,7 @@ fn corner_alpha(x: i32, y: i32, rect: SdlRect, radii: [f32; 4]) -> f32 {
 
 /// Render a line of text with font styling and text-decoration.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_text_run(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
@@ -1983,14 +1987,16 @@ fn draw_text_run(
     y: f32,
     opacity: f32,
     ctx: &LayoutContext,
+    preserve_spaces: bool,
 ) {
     draw_text_run_blur(
         canvas, textures, fonts, text_cache, text, style, max_width, box_height, x, y, opacity,
-        ctx, 0.0,
+        ctx, 0.0, preserve_spaces,
     )
 }
 
 /// `draw_text_run` with a baked-in shadow blur radius (0 for regular text).
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn draw_text_run_blur(
     canvas: &mut Canvas<Window>,
@@ -2006,6 +2012,7 @@ fn draw_text_run_blur(
     opacity: f32,
     ctx: &LayoutContext,
     blur: f32,
+    preserve_spaces: bool,
 ) {
     if text.is_empty() || opacity <= 0.0 {
         return;
@@ -2031,6 +2038,7 @@ fn draw_text_run_blur(
                 opacity,
                 ctx,
                 shadow_blur,
+                preserve_spaces,
             );
         }
     }
@@ -2053,7 +2061,15 @@ fn draw_text_run_blur(
         text_transform: &style.text_transform,
         white_space: &style.white_space,
     };
-    let mut lines = font::wrap_text(text, &opts);
+    // Anonymous runs are pre-broken line fragments the layout already
+    // measured: re-wrapping them with whitespace collapsing would eat the
+    // significant spaces between inline boxes (`<span>x</span> y` used to
+    // paint "xy"). Block text still wraps normally.
+    let mut lines = if preserve_spaces {
+        vec![font::apply_text_transform(text, &style.text_transform)]
+    } else {
+        font::wrap_text(text, &opts)
+    };
 
     // `line-clamp` truncates after N lines; `text-overflow: ellipsis` marks the
     // cut with an ellipsis (works for `nowrap` lines that overflow).

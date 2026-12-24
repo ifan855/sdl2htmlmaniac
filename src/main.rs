@@ -2559,3 +2559,108 @@ fn set_dom_attribute(element: &html::Handle, name: &str, value: &str) {
 fn demo_html() -> &'static str {
     include_str!("../assets/demo.html")
 }
+
+// ---------------------------------------------------------------------------
+// Tests: the animation / hover fast paths are what keep the renderer at 60
+// fps, so they get regression tests.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with(html: &str) -> App {
+        App::new(html.to_string(), None, None).expect("app")
+    }
+
+    /// A paint-only :hover transition must NOT relayout: the hover card
+    /// example (background/shadow/transform) is the case that used to
+    /// re-layout the whole document on every mouse move.
+    #[test]
+    fn hover_paint_only_change_does_not_relayout() {
+        let mut app = app_with(
+            "<body style='margin:0'><style>             #card:hover { background-color: #ffcc00; transform: scale(1.05); }             </style><div id='card' style='width: 200px; height: 100px;\
+             background-color: #405060; transition: background-color 200ms, transform 200ms'>\
+             card</div></body>",
+        );
+        app.ctx.viewport_width = 800.0;
+        app.ctx.viewport_height = 600.0;
+        app.relayout();
+        let epoch_before = app.ctx.frame_epoch;
+
+        // Move the pointer onto the card (it starts at y=0, 200x100).
+        app.handle_mouse_move(100, 50);
+        // No geometry property is involved, so the document must not be dirty.
+        assert!(
+            !app.dirty,
+            "paint-only hover must not schedule a relayout"
+        );
+        assert_eq!(
+            app.ctx.frame_epoch, epoch_before,
+            "frame epoch must not advance for paint-only hover"
+        );
+        // The :hover rule's paint-only values landed in the override map.
+        assert!(
+            !app.ctx.style_overrides.is_empty(),
+            "hover must produce style overrides"
+        );
+        // hover_chain[0] is the deepest element under the pointer.
+        let card_ptr = {
+            let el = app
+                .hover_chain
+                .first()
+                .expect("pointer is over the card");
+            Rc::as_ptr(el) as usize
+        };
+        let props = app
+            .ctx
+            .style_overrides
+            .get(&card_ptr)
+            .expect("overrides target the hovered card");
+        assert!(
+            props.iter().any(|(p, _)| p == "background-color"),
+            "background-color override present, got {:?}",
+            props
+        );
+    }
+
+    /// Ticking a paint-only keyframe animation must not relayout; only a
+    /// geometry animation (e.g. animating width) may.
+    #[test]
+    fn paint_only_keyframes_do_not_relayout() {
+        let mut app = app_with(
+            "<body style='margin:0'><style>\
+             @keyframes pulse { from { opacity: 0.4; } to { opacity: 1; } }\
+             #dot { width: 50px; height: 50px; background: red; animation: pulse 1000ms linear infinite; }\
+             </style><div id='dot'></div></body>",
+        );
+        app.ctx.viewport_width = 800.0;
+        app.ctx.viewport_height = 600.0;
+        app.relayout();
+        let epoch_before = app.ctx.frame_epoch;
+
+        // Advance well past the first keyframe step.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        app.tick_animations();
+        assert!(
+            !app.dirty,
+            "opacity keyframes must not schedule a relayout"
+        );
+        assert_eq!(app.ctx.frame_epoch, epoch_before);
+    }
+
+    /// Scrolling the document must never schedule a relayout.
+    #[test]
+    fn document_scroll_does_not_relayout() {
+        let mut app = app_with(
+            "<body style='margin:0'><div style='height: 2000px; background: #ccd'></div></body>",
+        );
+        app.ctx.viewport_width = 800.0;
+        app.ctx.viewport_height = 600.0;
+        app.relayout();
+        let epoch_before = app.ctx.frame_epoch;
+        app.handle_wheel(0.0, 120.0, 400, 300);
+        assert!(app.scroll_y > 0.0, "wheel scrolls the document");
+        assert!(!app.dirty, "document scroll must not schedule a relayout");
+        assert_eq!(app.ctx.frame_epoch, epoch_before);
+    }
+}

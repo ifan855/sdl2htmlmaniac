@@ -15,6 +15,10 @@ pub struct FontFace {
     pub family: String,
     pub weight: FontWeight,
     pub style: String,
+    /// True when the requested style is italic/oblique but the loaded face is
+    /// upright: glyphs are sheared at raster time, the way browsers
+    /// synthesise oblique when the family has no italic cut.
+    pub synthesize_italic: bool,
     /// Cached glyph bitmaps: (char, px_size) -> (bitmap, metrics)
     glyph_cache: HashMap<(char, u32), (Vec<u8>, fontdue::Metrics)>,
 }
@@ -26,6 +30,7 @@ impl FontFace {
             family,
             weight,
             style,
+            synthesize_italic: false,
             glyph_cache: HashMap::new(),
         }
     }
@@ -39,7 +44,14 @@ impl FontFace {
             return cached.clone();
         }
 
-        let (metrics, bitmap) = self.font.rasterize(ch, px_size);
+        let (mut metrics, bitmap) = self.font.rasterize(ch, px_size);
+        if self.synthesize_italic && metrics.width > 0 {
+            let sheared = shear_oblique(&bitmap, &metrics);
+            metrics.width = sheared.1;
+            let result = (sheared.0, metrics);
+            self.glyph_cache.insert(key, result.clone());
+            return result;
+        }
         let result = (bitmap, metrics);
         self.glyph_cache.insert(key, result.clone());
         result
@@ -49,6 +61,36 @@ impl FontFace {
     pub fn glyph_metrics(&self, ch: char, px_size: f32) -> fontdue::Metrics {
         self.font.metrics(ch, px_size)
     }
+}
+
+/// Shear a glyph bitmap to synthesise an oblique cut (~12 degrees, matching
+/// the browsers' synthetic oblique). The advance width is unchanged; the
+/// bitmap grows on the right because the top of the glyph leans right.
+fn shear_oblique(bitmap: &[u8], metrics: &fontdue::Metrics) -> (Vec<u8>, usize) {
+    let width = metrics.width;
+    let height = metrics.height;
+    // The bitmap's top row sits `ymin + height` above the baseline (fontdue's
+    // ymin is the bottom edge of the glyph relative to the baseline).
+    let ascent = (metrics.ymin as f32 + metrics.height as f32).max(0.0);
+    let shear = 0.21f32;
+    let extra = ((shear * ascent).ceil() as usize).max(1);
+    let new_width = width + extra;
+    let mut out = vec![0u8; new_width * height];
+    for row in 0..height {
+        let above_baseline = ascent - row as f32;
+        if above_baseline <= 0.0 {
+            // Below the baseline (descenders): no shift.
+            let src = row * width;
+            let dst = row * new_width;
+            out[dst..dst + width].copy_from_slice(&bitmap[src..src + width]);
+            continue;
+        }
+        let shift = (shear * above_baseline).round() as usize;
+        let src = row * width;
+        let dst = row * new_width + shift.min(extra);
+        out[dst..dst + width].copy_from_slice(&bitmap[src..src + width]);
+    }
+    (out, new_width)
 }
 
 /// Font manager — loads and caches system fonts.
@@ -92,7 +134,13 @@ impl FontManager {
         let key = (resolved.clone(), weight_key(weight), style.to_string());
 
         if !self.fonts.contains_key(&key) {
-            let make_face = |font: Font| FontFace::new(font, resolved.clone(), weight, style.to_string());
+            let wants_italic = style.contains("italic") || style.contains("oblique");
+            let make_face = |(font, file_italic): (Font, bool)| {
+                let mut face =
+                    FontFace::new(font, resolved.clone(), weight, style.to_string());
+                face.synthesize_italic = wants_italic && !file_italic;
+                face
+            };
             let requested = key.0.to_lowercase();
             let web_font = self
                 .registered
@@ -111,7 +159,7 @@ impl FontManager {
                 .cloned()
                 .and_then(|data| Font::from_bytes(data, FontSettings::default()).ok());
             let face = web_font
-                .map(make_face)
+                .map(|font| make_face((font, false)))
                 .or_else(|| load_system_font(&resolved, weight, style).map(make_face))
                 // Fall back to the default family, then to any font at all.
                 .or_else(|| {
@@ -355,11 +403,21 @@ fn default_font_family() -> String {
     }
 }
 
-/// Find and load a system font file.
-fn load_system_font(family: &str, weight: FontWeight, style: &str) -> Option<Font> {
+/// Find and load a system font file. Returns the font plus whether the file
+/// itself is an italic/oblique cut (used for synthetic oblique decisions).
+fn load_system_font(family: &str, weight: FontWeight, style: &str) -> Option<(Font, bool)> {
     let path = find_font_file(family, weight, style)?;
+    let file_italic = {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        name.contains("italic") || name.contains("oblique")
+    };
     let bytes = std::fs::read(&path).ok()?;
-    Font::from_bytes(bytes, FontSettings::default()).ok()
+    Font::from_bytes(bytes, FontSettings::default())
+        .ok()
+        .map(|font| (font, file_italic))
 }
 
 /// Last-resort fallback: load the first loadable font file on the system.

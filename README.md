@@ -55,6 +55,27 @@ Linux is the primary development target. macOS and Windows code paths are presen
   CPU pixel work still happens once per unique asset — on first paint or when
   its inputs change — after which the steady-state frame is pure GPU work.
 
+- Browser-style invalidation. Animated properties split into two paths:
+  paint-only changes (`opacity`, `transform`, colours, filters, shadows, …)
+  are hot-swapped into the existing layout tree — no relayout, no cache
+  invalidation — while geometry-affecting properties schedule a full relayout.
+  Scrolling the document is a pure repaint (no relayout per wheel tick), and
+  `:hover` transitions patch the tree directly. A page full of running
+  animations therefore stays at 60 fps instead of relaying out the whole
+  document every frame.
+- Layout matches browsers on the core CSS boxes: `flex-basis`, `flex-wrap`,
+  per-line cross sizing and `align-content: stretch` (definite sizes only),
+  CSS 2.1 margin collapsing (including collapse-through parents and
+  self-collapsing empty blocks), real line-box baselines from font metrics
+  (mixed font sizes sit on one baseline), `position: fixed` out of flow,
+  `position: relative` visual-only shifts, full-width blocks beside floats,
+  and `border-spacing` with outer-edge gaps.
+- Fonts resolve the way Linux browsers do: `fontconfig` (`fc-match`) is the
+  primary resolver, with per-weight face selection and metric aliases
+  (Arial → Liberation Sans). `font-family` lists walk their candidates in
+  order, so `"Liberation Sans", Arial, sans-serif` means the same thing it
+  does in Firefox.
+
 ## Requirements
 
 - Rust with Cargo.
@@ -65,6 +86,14 @@ Linux is the primary development target. macOS and Windows code paths are presen
 
 ```sh
 cargo build --bins
+```
+
+For day-to-day use build the optimised binary — the renderer's hot paths
+(style resolution, text measurement, GPU cache bookkeeping) benefit heavily
+from LTO, and animations run several times faster than in a debug build:
+
+```sh
+cargo build --release --bins
 ```
 
 This produces two binaries:
@@ -103,6 +132,9 @@ Useful screenshot options:
   for a full-page capture).
 - `--wait-ms N` settles animations and video players for `N` milliseconds before
   the frame is captured, so keyframes and video frames are mid-flight.
+- `--profile N` runs the live loop for N frames and prints frame-time
+  statistics (mean / p95 / max) plus relayout counts, for headless
+  performance checks of animations, scrolling and hover.
 
 The renderer prints the IPC socket or pipe name and the active SDL render
 backend when it starts.
