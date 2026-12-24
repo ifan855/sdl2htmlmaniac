@@ -99,31 +99,101 @@ pub(crate) fn layout_table(
             all_rows.push((row.clone(), style, vars, cells));
         }
     }
-    let num_cols = all_rows.iter().map(|r| r.3.len()).max().unwrap_or(0);
+    // --- cell placement (colspan / rowspan) ---------------------------------
+    let mut occupied: Vec<Vec<bool>> = Vec::new();
+    let mut row_cells: Vec<Vec<TableCell>> = Vec::new();
+    for (row_idx, (_row, row_style, row_vars, cells)) in all_rows.iter().enumerate() {
+        while occupied.len() <= row_idx {
+            occupied.push(Vec::new());
+        }
+        let mut col = 0usize;
+        let mut placed: Vec<TableCell> = Vec::new();
+        for (cell_idx, cell) in cells.iter().enumerate() {
+            let (style, vars) = compute_style(
+                cell,
+                stylesheets,
+                Some(row_style),
+                row_vars,
+                cell_idx,
+                cells,
+                ctx.root_font_size,
+                &ctx.style_overrides,
+            );
+            if style.display == Display::None || style.visibility == Visibility::Hidden {
+                continue;
+            }
+            while occupied
+                .get(row_idx)
+                .map(|r| r.get(col).copied().unwrap_or(false))
+                .unwrap_or(false)
+            {
+                col += 1;
+            }
+            let col_span = html::get_attribute(cell, "colspan")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 64);
+            let row_span = html::get_attribute(cell, "rowspan")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 512);
+            occupy_cell(&mut occupied, row_idx, col, row_span, col_span);
+            placed.push(TableCell {
+                handle: cell.clone(),
+                style,
+                vars,
+                col,
+                col_span,
+                row_span,
+            });
+            col += col_span;
+        }
+        row_cells.push(placed);
+    }
+
+    let num_cols = occupied
+        .iter()
+        .map(|r| r.len())
+        .max()
+        .unwrap_or(0)
+        .max(
+            row_cells
+                .iter()
+                .map(|cells| cells.iter().map(|c| c.col + c.col_span).max().unwrap_or(0))
+                .max()
+                .unwrap_or(0),
+        );
     if num_cols == 0 {
         boxes.extend(captions);
         return (boxes, y);
     }
 
-    // Column widths: prefer explicit cell widths from the first row, otherwise
-    // distribute the table's available width evenly.
+    // Column widths: explicit cell widths first, then a fair share of the rest.
     let mut col_widths = vec![0.0f32; num_cols];
-    let mut explicit_total = 0.0;
-    for (col, cell) in all_rows[0].3.iter().take(num_cols).enumerate() {
-        if let Some(css) = html::get_attribute(cell, "style") {
-            if let Some(px) = css
-                .split(';')
-                .find_map(|d| d.split_once(':').and_then(|(p, v)| (p.trim() == "width").then(|| v.trim())))
-                .and_then(|v| v.strip_suffix("px"))
-                .and_then(|v| v.parse::<f32>().ok())
-            {
-                col_widths[col] = px;
-                explicit_total += px;
+    if let Some(first_row) = row_cells.first() {
+        for cell in first_row {
+            let Some(spec) = explicit_cell_width(&cell.handle) else {
+                continue;
+            };
+            let span = cell.col_span.max(1) as f32;
+            let width = if let Some(px) = spec.strip_suffix("px").and_then(|v| v.trim().parse::<f32>().ok()) {
+                Some(px)
+            } else if let Some(pct) = spec.strip_suffix('%').and_then(|v| v.trim().parse::<f32>().ok()) {
+                Some(content_rect.width() * pct / 100.0)
+            } else {
+                spec.parse::<f32>().ok()
+            };
+            if let Some(width) = width {
+                let per = width / span;
+                for c in cell.col..(cell.col + cell.col_span).min(num_cols) {
+                    col_widths[c] = per;
+                }
             }
         }
     }
-    let remaining = (content_rect.width() - explicit_total).max(0.0);
+    let explicit_total: f32 = col_widths.iter().sum();
     let unspecified = col_widths.iter().filter(|w| **w <= 0.0).count();
+    let remaining = (content_rect.width() - explicit_total).max(0.0);
     if unspecified > 0 {
         let share = remaining / unspecified as f32;
         for w in &mut col_widths {
@@ -138,9 +208,60 @@ pub(crate) fn layout_table(
         }
     }
 
-    // Lay out rows, building boxes for cells.
-    let mut laid_out_rows: Vec<LayoutBox> = Vec::new();
-    for (row, row_style, row_vars, cells) in &all_rows {
+    let mut col_offsets = Vec::with_capacity(num_cols);
+    let mut cursor_x = content_rect.origin.x;
+    for w in &col_widths {
+        col_offsets.push(cursor_x);
+        cursor_x += *w;
+    }
+    let span_width = |cell: &TableCell| -> f32 {
+        (cell.col..(cell.col + cell.col_span).min(num_cols))
+            .map(|c| col_widths[c])
+            .sum()
+    };
+
+    // Measure cell heights, then size rows (distributing rowspans).
+    let mut cell_heights: Vec<Vec<f32>> = Vec::new();
+    for cells in &row_cells {
+        let mut heights = Vec::new();
+        for cell in cells {
+            let width = span_width(cell).max(0.0);
+            heights.push(estimated_border_height(
+                &cell.handle,
+                &cell.style,
+                &cell.vars,
+                ctx,
+                stylesheets,
+                width,
+            ));
+        }
+        cell_heights.push(heights);
+    }
+
+    let mut row_heights = vec![0.0f32; row_cells.len().max(occupied.len()).max(1)];
+    for (row_idx, cells) in row_cells.iter().enumerate() {
+        for (cell_idx, cell) in cells.iter().enumerate() {
+            if cell.row_span <= 1 {
+                row_heights[row_idx] = row_heights[row_idx].max(cell_heights[row_idx][cell_idx]);
+            }
+        }
+    }
+    for (row_idx, cells) in row_cells.iter().enumerate() {
+        for (cell_idx, cell) in cells.iter().enumerate() {
+            let span = cell.row_span.max(1);
+            if span <= 1 {
+                continue;
+            }
+            let height = cell_heights[row_idx][cell_idx];
+            let last = (row_idx + span - 1).min(row_heights.len() - 1);
+            let spanned: f32 = row_heights[row_idx..=last].iter().sum();
+            if spanned < height {
+                row_heights[last] += height - spanned;
+            }
+        }
+    }
+    // Explicit row heights win when they are larger.
+    for (row_idx, (_, row_style, _)) in all_rows.iter().enumerate().take(row_heights.len()) {
         let row_font = row_style.font_size.to_px(
             ctx.root_font_size,
             ctx.root_font_size,
@@ -148,71 +269,54 @@ pub(crate) fn layout_table(
             ctx.viewport_height,
             content_rect.width(),
         );
-        let explicit_row_h = match &row_style.height {
-            Length::Auto | Length::None => None,
-            l => Some(resolve(l.clone(), row_font, ctx, content_rect.width())),
-        };
-        let mut cell_boxes = Vec::new();
-        let mut x = content_rect.origin.x;
-        let mut row_height = explicit_row_h.unwrap_or(0.0);
-        for (col, cell) in cells.iter().take(num_cols).enumerate() {
-            let (cell_style, cell_vars) = compute_style(
-                cell,
-                stylesheets,
-                Some(row_style),
-                row_vars,
-                col,
-                cells,
-                ctx.root_font_size,
-                &ctx.style_overrides,
-            );
-            if cell_style.display == Display::None || cell_style.visibility == Visibility::Hidden {
-                x += col_widths[col];
-                continue;
-            }
-            let cb_font = cell_style.font_size.to_px(
-                ctx.root_font_size,
-                ctx.root_font_size,
-                ctx.viewport_width,
-                ctx.viewport_height,
-                col_widths[col],
-            );
-            let pad_l = resolve(cell_style.padding.left.clone(), cb_font, ctx, col_widths[col]);
-            let pad_r = resolve(cell_style.padding.right.clone(), cb_font, ctx, col_widths[col]);
-            let pad_t = resolve(cell_style.padding.top.clone(), cb_font, ctx, col_widths[col]);
-            let pad_b = resolve(cell_style.padding.bottom.clone(), cb_font, ctx, col_widths[col]);
-            let bor_l = resolve(cell_style.border_width.left.clone(), cb_font, ctx, col_widths[col]);
-            let bor_r = resolve(cell_style.border_width.right.clone(), cb_font, ctx, col_widths[col]);
-            let bor_t = resolve(cell_style.border_width.top.clone(), cb_font, ctx, col_widths[col]);
-            let bor_b = resolve(cell_style.border_width.bottom.clone(), cb_font, ctx, col_widths[col]);
-            let content_w = (col_widths[col] - pad_l - pad_r - bor_l - bor_r).max(0.0);
+        if let Length::Auto | Length::None = row_style.height {
+            continue;
+        }
+        let px = resolve(row_style.height.clone(), row_font, ctx, content_rect.width());
+        row_heights[row_idx] = row_heights[row_idx].max(px);
+    }
 
-            let est = estimated_border_height(cell, &cell_style, &cell_vars, ctx, stylesheets, col_widths[col]);
-            let est = match &cell_style.height {
-                Length::Auto | Length::None => est,
-                l => resolve(l.clone(), cb_font, ctx, col_widths[col])
-                    + match cell_style.box_sizing {
-                        crate::css::BoxSizing::ContentBox => pad_t + pad_b + bor_t + bor_b,
-                        crate::css::BoxSizing::BorderBox => 0.0,
-                    },
-            };
-            row_height = row_height.max(est);
+    let mut row_offsets = Vec::with_capacity(row_heights.len());
+    let mut cursor_y = y;
+    for h in &row_heights {
+        row_offsets.push(cursor_y);
+        cursor_y += h;
+    }
+
+    // Lay out rows, building boxes for cells.
+    let mut laid_out_rows: Vec<LayoutBox> = Vec::new();
+    for (row_idx, (row, row_style, row_vars, _cells)) in all_rows.iter().enumerate() {
+        let row_y = row_offsets.get(row_idx).copied().unwrap_or(cursor_y);
+        let row_height = row_heights.get(row_idx).copied().unwrap_or(0.0);
+        let mut cell_boxes = Vec::new();
+        for cell in &row_cells[row_idx] {
+            let width = span_width(cell);
+            let last_row = (row_idx + cell.row_span.max(1) - 1).min(row_heights.len() - 1);
+            let bottom = row_offsets.get(last_row).copied().unwrap_or(row_y)
+                + row_heights.get(last_row).copied().unwrap_or(row_height);
+            let height = (bottom - row_y).max(0.0);
             let cell_rect = PixelRect::new(
-                PixelPoint::new(x, y),
-                PixelSize::new(col_widths[col], est.max(pad_t + pad_b + bor_t + bor_b)),
+                PixelPoint::new(col_offsets.get(cell.col).copied().unwrap_or(content_rect.origin.x), row_y),
+                PixelSize::new(width, height.max(0.0)),
             );
             let b = layout_element_box(
-                cell, cell_style, cell_vars, cell_rect, ctx, stylesheets, abspos_containing, col, false, None,
+                &cell.handle,
+                cell.style.clone(),
+                cell.vars.clone(),
+                cell_rect,
+                ctx,
+                stylesheets,
+                abspos_containing,
+                cell.col,
+                false,
+                None,
             );
-            row_height = row_height.max(b.rect.height());
-            let _ = content_w;
             cell_boxes.push(b);
-            x += col_widths[col];
         }
         let mut row_box = LayoutBox::new(
             row.clone(),
             PixelRect::new(
-                PixelPoint::new(content_rect.origin.x, y),
+                PixelPoint::new(content_rect.origin.x, row_y),
                 PixelSize::new(content_rect.width(), row_height),
             ),
             row_style.clone(),
@@ -220,24 +324,24 @@ pub(crate) fn layout_table(
         );
         row_box.children = cell_boxes;
         laid_out_rows.push(row_box);
-        y += row_height;
     }
+    y = cursor_y;
 
     // Preserve row-group wrappers so group backgrounds/borders render.
-    if groups.iter().any(|(h, _, _, _)| h.is_some()) {
+    if groups.iter().any(|(handle, _, _, _)| handle.is_some()) {
         for (group_handle, group_style, group_vars, rows) in &groups {
             let Some(handle) = group_handle else {
                 // Ungrouped rows: emit directly.
-                for rb in &laid_out_rows {
-                    if rows.iter().any(|r| std::rc::Rc::ptr_eq(r, &rb.element)) {
-                        boxes.push(rb.clone());
+                for row_box in &laid_out_rows {
+                    if rows.iter().any(|r| std::rc::Rc::ptr_eq(r, &row_box.element)) {
+                        boxes.push(row_box.clone());
                     }
                 }
                 continue;
             };
             let group_rows: Vec<LayoutBox> = laid_out_rows
                 .iter()
-                .filter(|rb| rows.iter().any(|r| std::rc::Rc::ptr_eq(r, &rb.element)))
+                .filter(|row_box| rows.iter().any(|r| std::rc::Rc::ptr_eq(r, &row_box.element)))
                 .cloned()
                 .collect();
             if group_rows.is_empty() {
@@ -245,7 +349,7 @@ pub(crate) fn layout_table(
             }
             let top = group_rows[0].rect.origin.y;
             let bottom = group_rows.last().unwrap().rect.max_y();
-            let mut gb = LayoutBox::new(
+            let mut group_box = LayoutBox::new(
                 handle.clone(),
                 PixelRect::new(
                     PixelPoint::new(content_rect.origin.x, top),
@@ -254,8 +358,8 @@ pub(crate) fn layout_table(
                 group_style.clone(),
                 group_vars.clone(),
             );
-            gb.children = group_rows;
-            boxes.push(gb);
+            group_box.children = group_rows;
+            boxes.push(group_box);
         }
     } else {
         boxes.extend(laid_out_rows);
@@ -307,4 +411,42 @@ pub(crate) fn layout_row_children(
         x += col_w;
     }
     boxes
+}
+
+/// One placed table cell: its element, style and grid position.
+struct TableCell {
+    handle: Handle,
+    style: ComputedStyle,
+    vars: CssVariables,
+    col: usize,
+    col_span: usize,
+    row_span: usize,
+}
+
+/// Mark cells covered by a spanning `<td>`/`<th>`.
+fn occupy_cell(occupied: &mut Vec<Vec<bool>>, row: usize, col: usize, row_span: usize, col_span: usize) {
+    for r in row..row + row_span.max(1) {
+        while occupied.len() <= r {
+            occupied.push(Vec::new());
+        }
+        let grid_row = &mut occupied[r];
+        if grid_row.len() < col + col_span.max(1) {
+            grid_row.resize(col + col_span.max(1), false);
+        }
+        for c in col..col + col_span.max(1) {
+            grid_row[c] = true;
+        }
+    }
+}
+
+/// `width` from the attribute, or the inline `style="width: …"` declaration.
+fn explicit_cell_width(cell: &Handle) -> Option<String> {
+    if let Some(width) = html::get_attribute(cell, "width") {
+        return Some(width.trim().to_string());
+    }
+    let css = html::get_attribute(cell, "style")?;
+    css.split(';').find_map(|decl| {
+        let (property, value) = decl.split_once(':')?;
+        (property.trim() == "width").then(|| value.trim().to_string())
+    })
 }

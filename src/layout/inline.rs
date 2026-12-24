@@ -3,7 +3,10 @@
 
 use markup5ever_rcdom::Handle;
 
-use crate::css::{compute_style, ComputedStyle, CssVariables, Display, TextAlign, Visibility};
+use crate::css::{
+    compute_pseudo_style, compute_style, content_text, ComputedStyle, CssVariables, Display,
+    TextAlign, Visibility,
+};
 use crate::html::{self, NodeData};
 use crate::layout::{resolve, text_options, LayoutBox, LayoutContext, PixelPoint, PixelRect, PixelSize};
 use crate::render::font as font_sys;
@@ -26,6 +29,55 @@ struct Flow<'a> {
     line_width: f32,
     line_height: f32,
     element_index: usize,
+    /// Out-of-flow float boxes (left/right) the current band must flow around.
+    floats: Vec<FloatBox>,
+}
+
+/// A `float` box: the horizontal band it occupies.
+struct FloatBox {
+    side: String,
+    top: f32,
+    bottom: f32,
+    width: f32,
+}
+
+impl<'a> Flow<'a> {
+    /// Total left/right float width intersecting the band starting at `y`.
+    fn float_insets_at(&self, y: f32) -> (f32, f32) {
+        let mut left = 0.0;
+        let mut right = 0.0;
+        for float in &self.floats {
+            if float.top <= y && y < float.bottom {
+                match float.side.as_str() {
+                    "left" => left += float.width,
+                    _ => right += float.width,
+                }
+            }
+        }
+        (left, right)
+    }
+
+    /// Width available to a line starting at the current flow position.
+    fn line_limit(&self) -> f32 {
+        let (left, right) = self.float_insets_at(self.y);
+        (self.content_rect.width() - left - right).max(1.0)
+    }
+
+    /// First y that is clear of the floats named by `clear`.
+    fn clear_offset(&self, clear: &str) -> f32 {
+        let mut y = 0.0f32;
+        for float in &self.floats {
+            let affected = match clear {
+                "left" | "inline-start" => float.side == "left",
+                "right" | "inline-end" => float.side == "right",
+                _ => true,
+            };
+            if affected {
+                y = y.max(float.bottom);
+            }
+        }
+        y
+    }
 }
 
 enum Piece {
@@ -62,10 +114,115 @@ pub(crate) fn layout_inline_flow(
         line_width: 0.0,
         line_height: super::line_height_px(parent_style, font_px),
         element_index: 0,
+        floats: Vec::new(),
     };
+    place_pseudo(element, "before", &mut flow);
     process_children(&html::children(element), &mut flow);
+    place_pseudo(element, "after", &mut flow);
     flush_line(&mut flow);
     (flow.boxes, flow.y)
+}
+
+/// The element's element-siblings plus its index among them.
+fn element_siblings(element: &Handle) -> (Vec<Handle>, usize) {
+    match html::element_parent_handle(element) {
+        Some(parent) => {
+            let siblings: Vec<Handle> = html::children(&parent)
+                .into_iter()
+                .filter(|h| html::is_element(h))
+                .collect();
+            let index = siblings
+                .iter()
+                .position(|h| std::rc::Rc::ptr_eq(h, element))
+                .unwrap_or(0);
+            (siblings, index)
+        }
+        None => (vec![element.clone()], 0),
+    }
+}
+
+/// Build the box for a generated `::before` / `::after` pseudo-element.
+fn pseudo_layout_box(element: &Handle, pseudo: &str, flow: &mut Flow) -> Option<LayoutBox> {
+    let (siblings, index) = element_siblings(element);
+    let style = compute_pseudo_style(
+        element,
+        pseudo,
+        flow.stylesheets,
+        flow.parent_style,
+        flow.parent_vars,
+        &siblings,
+        index,
+        flow.ctx.root_font_size,
+    )?;
+    if style.display == Display::None {
+        return None;
+    }
+    let text = content_text(&style, element).unwrap_or_default();
+    let font_px = style.font_size.to_px(
+        flow.ctx.root_font_size,
+        flow.ctx.root_font_size,
+        flow.ctx.viewport_width,
+        flow.ctx.viewport_height,
+        flow.content_rect.width().max(1.0),
+    );
+    let opts = super::text_options(&style, font_px, flow.content_rect.width(), flow.ctx);
+    let text_width = if text.is_empty() {
+        0.0
+    } else {
+        font_sys::measure_line(&text, &opts)
+    };
+    let width = match &style.width {
+        crate::css::Length::Auto | crate::css::Length::None => text_width,
+        length => resolve(length.clone(), font_px, flow.ctx, flow.content_rect.width()),
+    };
+    let height = match &style.height {
+        crate::css::Length::Auto | crate::css::Length::None => {
+            if text.is_empty() {
+                0.0
+            } else {
+                super::line_height_px(&style, font_px)
+            }
+        }
+        length => resolve(length.clone(), font_px, flow.ctx, flow.content_rect.width()),
+    };
+    if text.is_empty() && width <= 0.0 && height <= 0.0 {
+        return None;
+    }
+    let mut b = LayoutBox::new(
+        element.clone(),
+        PixelRect::new(
+            PixelPoint::new(flow.content_rect.origin.x, flow.y),
+            PixelSize::new(width, height),
+        ),
+        style,
+        flow.parent_vars.clone(),
+    );
+    if !text.is_empty() {
+        b.text_run = Some(text);
+    }
+    Some(b)
+}
+
+/// Lay out a pseudo-element as a block or inline box in the current flow.
+fn place_pseudo(element: &Handle, pseudo: &str, flow: &mut Flow) {
+    let Some(mut b) = pseudo_layout_box(element, pseudo, flow) else {
+        return;
+    };
+    if b.style.display.is_inline_level() {
+        let w = b.rect.width();
+        if flow.line_width + w > flow.content_rect.width() && !flow.line.is_empty() {
+            flush_line(flow);
+        }
+        flow.line_height = flow.line_height.max(b.rect.height());
+        flow.line.push(Piece::Box(b));
+        flow.line_width += w;
+        return;
+    }
+    flush_line(flow);
+    b.rect.origin.x = flow.content_rect.origin.x;
+    b.rect.origin.y = flow.y;
+    flow.y = b.rect.max_y();
+    flow.boxes.push(b);
 }
 
 fn parent_font_px(style: &ComputedStyle, ctx: &LayoutContext, width: f32) -> f32 {
@@ -85,41 +242,88 @@ fn flush_line(flow: &mut Flow) {
     }
     let font_px = parent_font_px(flow.parent_style, flow.ctx, flow.content_rect.width());
     let opts = text_options(flow.parent_style, font_px, flow.content_rect.width(), flow.ctx);
-    let extra = (flow.content_rect.width() - flow.line_width).max(0.0);
-    let (start_x, gap) = match flow.parent_style.text_align {
-        TextAlign::Left => (flow.content_rect.origin.x, 0.0),
-        TextAlign::Center => (flow.content_rect.origin.x + extra / 2.0, 0.0),
-        TextAlign::Right => (flow.content_rect.origin.x + extra, 0.0),
+
+    // Floats narrow the band this line lives in.
+    let (float_left, float_right) = flow.float_insets_at(flow.y);
+    let line_width = (flow.content_rect.width() - float_left - float_right).max(0.0);
+    let extra = (line_width - flow.line_width).max(0.0);
+    let base_x = flow.content_rect.origin.x + float_left;
+
+    // Right-to-left writing mirrors the alignment keywords.
+    let rtl = flow.parent_style.direction.eq_ignore_ascii_case("rtl");
+    let align = if rtl {
+        match flow.parent_style.text_align {
+            TextAlign::Left => TextAlign::Right,
+            TextAlign::Right => TextAlign::Left,
+            other => other,
+        }
+    } else {
+        flow.parent_style.text_align
+    };
+    let (mut start_x, gap) = match align {
+        TextAlign::Left => (base_x, 0.0),
+        TextAlign::Center => (base_x + extra / 2.0, 0.0),
+        TextAlign::Right => (base_x + extra, 0.0),
         TextAlign::Justify => {
             let gaps = flow.line.len().saturating_sub(1);
-            (flow.content_rect.origin.x, if gaps > 0 { extra / gaps as f32 } else { 0.0 })
+            (base_x, if gaps > 0 { extra / gaps as f32 } else { 0.0 })
         }
     };
-    let mut x = start_x;
-    for piece in flow.line.drain(..) {
+
+    if flow.boxes.is_empty() {
+        // `text-indent` shifts the first line of a block.
+        let indent = resolve(
+            flow.parent_style.text_indent.clone(),
+            font_px,
+            flow.ctx,
+            flow.content_rect.width(),
+        );
+        if rtl {
+            start_x -= indent;
+        } else {
+            start_x += indent;
+        }
+    }
+
+    let pieces: Vec<Piece> = flow.line.drain(..).collect();
+    let widths: Vec<f32> = pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Text(text) => font_sys::measure_line(text, &opts),
+            Piece::Box(b) => b.rect.width(),
+        })
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>()
+        + gap * pieces.len().saturating_sub(1) as f32;
+
+    let mut x = if rtl { start_x + total } else { start_x };
+    for (piece, width) in pieces.into_iter().zip(widths) {
+        if rtl {
+            x -= width;
+        }
         match piece {
             Piece::Text(text) => {
-                let w = font_sys::measure_line(&text, &opts);
                 let mut b = LayoutBox::new(
                     flow.element.clone(),
-                    PixelRect::new(PixelPoint::new(x, flow.y), PixelSize::new(w.max(0.0), flow.line_height)),
+                    PixelRect::new(
+                        PixelPoint::new(x, flow.y),
+                        PixelSize::new(width.max(0.0), flow.line_height),
+                    ),
                     flow.parent_style.clone(),
                     flow.parent_vars.clone(),
                 );
                 b.text_run = Some(text);
                 b.anonymous = true;
                 flow.boxes.push(b);
-                x += w + gap;
             }
             Piece::Box(mut b) => {
                 b.rect.origin.x = x;
                 // Align the bottom of inline boxes near the text baseline.
                 b.rect.origin.y = flow.y + (flow.line_height - b.rect.height()).max(0.0) * 0.8;
-                let w = b.rect.width();
                 flow.boxes.push(b);
-                x += w + gap;
             }
         }
+        x += if rtl { -(width + gap) } else { width + gap };
     }
     flow.line_width = 0.0;
     flow.line_height = super::line_height_px(flow.parent_style, font_px);
@@ -145,7 +349,28 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                         }
                     }
                     let w = font_sys::measure_line(&token, &opts);
-                    if flow.line_width + w > flow.content_rect.width() && !flow.line.is_empty() {
+                    let breakable = flow.parent_style.word_break != "normal"
+                        || matches!(
+                            flow.parent_style.overflow_wrap.as_str(),
+                            "anywhere" | "break-word"
+                        );
+                    if breakable && w > flow.line_limit() && !token.trim().is_empty() {
+                        for chunk in break_long_token(&token, &opts, flow.line_limit()) {
+                            let chunk_width = font_sys::measure_line(&chunk, &opts);
+                            if flow.line_width + chunk_width > flow.line_limit()
+                                && !flow.line.is_empty()
+                            {
+                                flush_line(flow);
+                            }
+                            match flow.line.last_mut() {
+                                Some(Piece::Text(t)) => t.push_str(&chunk),
+                                _ => flow.line.push(Piece::Text(chunk)),
+                            }
+                            flow.line_width += chunk_width;
+                        }
+                        continue;
+                    }
+                    if flow.line_width + w > flow.line_limit() && !flow.line.is_empty() {
                         // Drop trailing whitespace before wrapping.
                         if let Some(Piece::Text(t)) = flow.line.last_mut() {
                             let trimmed = t.trim_end().to_string();
@@ -223,20 +448,95 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                     continue;
                 }
 
+                // `float: left|right` takes the element out of the flow and lets
+                // the following lines and blocks flow beside it.
+                let float_side = style.float.trim().to_lowercase();
+                if float_side == "left" || float_side == "right" {
+                    flush_line(flow);
+                    let (left_inset, right_inset) = flow.float_insets_at(flow.y);
+                    let available = (flow.content_rect.width()
+                        - left_inset
+                        - right_inset
+                        - margin_l
+                        - margin_r)
+                        .max(1.0);
+                    let rect = PixelRect::new(
+                        PixelPoint::new(flow.content_rect.origin.x, flow.y),
+                        PixelSize::new(0.0, 0.0),
+                    );
+                    let mut b = super::layout_element_box(
+                        node,
+                        style.clone(),
+                        vars,
+                        rect,
+                        flow.ctx,
+                        flow.stylesheets,
+                        flow.abspos_containing,
+                        index,
+                        true,
+                        Some(available),
+                    );
+                    let mut top = flow.y + margin_t;
+                    for existing in &flow.floats {
+                        if existing.side == float_side
+                            && existing.top <= top
+                            && existing.bottom > top
+                        {
+                            top = existing.bottom;
+                        }
+                    }
+                    let (left_now, right_now) = flow.float_insets_at(top);
+                    let x = if float_side == "left" {
+                        flow.content_rect.origin.x + left_now + margin_l
+                    } else {
+                        flow.content_rect.max_x() - right_now - margin_r - b.rect.width()
+                    };
+                    b.rect.origin.x = x;
+                    b.rect.origin.y = top;
+                    let bottom = top + b.rect.height() + margin_b;
+                    let width = b.rect.width() + margin_l + margin_r;
+                    flow.floats.push(FloatBox {
+                        side: float_side,
+                        top,
+                        bottom,
+                        width,
+                    });
+                    flow.boxes.push(b);
+                    continue;
+                }
+
                 if !style.display.is_inline_level() {
                     // Block-level child: flush inline line, then stack.
                     flush_line(flow);
+
+                    // `clear` drops the box below earlier floats.
+                    let clear = style.clear.trim().to_lowercase();
+                    if clear != "none" {
+                        let offset = flow.clear_offset(&clear);
+                        if offset > flow.y {
+                            flow.y = offset;
+                        }
+                    }
                     let collapsed_top = if flow.prev_collapsed {
                         super::collapse_margins(flow.prev_margin_bottom, margin_t)
                     } else {
                         margin_t
                     };
+                    let (float_left, float_right) = flow.float_insets_at(flow.y + collapsed_top);
                     let width = match &style.width {
-                        crate::css::Length::Auto => (flow.content_rect.width() - margin_l - margin_r).max(0.0),
+                        crate::css::Length::Auto => (flow.content_rect.width()
+                            - float_left
+                            - float_right
+                            - margin_l
+                            - margin_r)
+                            .max(0.0),
                         _ => flow.content_rect.width(), // explicit width resolved in layout_element_box
                     };
                     let rect = PixelRect::new(
-                        PixelPoint::new(flow.content_rect.origin.x + margin_l, flow.y + collapsed_top),
+                        PixelPoint::new(
+                            flow.content_rect.origin.x + float_left + margin_l,
+                            flow.y + collapsed_top,
+                        ),
                         PixelSize::new(width, 0.0),
                     );
                     let b = super::layout_element_box(
@@ -255,13 +555,14 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                     PixelPoint::new(flow.content_rect.origin.x, flow.y),
                     PixelSize::new(0.0, 0.0),
                 );
+                let available = (flow.line_limit() - flow.line_width).max(1.0);
                 let b = super::layout_element_box(
                     node, style.clone(), vars, rect, flow.ctx, flow.stylesheets,
-                    flow.abspos_containing, index, true, None,
+                    flow.abspos_containing, index, true, Some(available),
                 );
                 let w = b.rect.width() + margin_l + margin_r;
                 let bh = b.rect.height();
-                if flow.line_width + w > flow.content_rect.width() && !flow.line.is_empty() {
+                if flow.line_width + w > flow.line_limit() && !flow.line.is_empty() {
                     flush_line(flow);
                 }
                 flow.line.push(Piece::Box(b));
@@ -271,6 +572,31 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
             _ => {}
         }
     }
+}
+
+/// Break an over-long word into chunks that fit `max_width`.
+fn break_long_token(
+    token: &str,
+    opts: &crate::render::font::TextOptions,
+    max_width: f32,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in token.chars() {
+        current.push(ch);
+        if font_sys::measure_line(&current, opts) > max_width && current.chars().count() > 1 {
+            if let Some(last) = current.pop() {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                current.push(last);
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
 }
 
 fn split_inline_words(s: &str, pre: bool) -> Vec<String> {

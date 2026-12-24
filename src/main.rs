@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use sdl2::event::{Event, WindowEvent};
-use sdl2::mouse::{MouseButton, MouseWheelDirection};
+use sdl2::keyboard::{Keycode, Mod};
+use sdl2::mouse::{Cursor, MouseButton, MouseWheelDirection, SystemCursor};
 
 use sdl2htmlmaniac::animation::{self, AnimationEngine};
 use sdl2htmlmaniac::assets::AssetStore;
 use sdl2htmlmaniac::css::parser::{self, StyleSheet};
-use sdl2htmlmaniac::css::{self, Keyframe};
+use sdl2htmlmaniac::css::{self, Keyframe, Overflow};
 use sdl2htmlmaniac::events::{describe_target, EventListener, EventSystem};
 use sdl2htmlmaniac::html;
 use sdl2htmlmaniac::ipc::{Command, IpcServer, Response};
@@ -83,6 +84,7 @@ fn main() -> Result<()> {
         }
         {
             let mut renderer = render::Renderer::new(&mut canvas);
+    app.register_web_fonts(&mut renderer);
             renderer.render(&app.layout, &app.ctx, app.scroll_y);
         }
         save_screenshot(&mut canvas, &path)?;
@@ -98,6 +100,9 @@ fn main() -> Result<()> {
     // recreating it per frame used to reload every font ~60 times a second.
     let mut renderer = render::Renderer::new(&mut canvas);
 
+    let mut applied_cursor = String::from("default");
+    // SDL keeps a pointer to the active cursor, so it must stay alive.
+    let mut active_cursor: Option<Cursor> = None;
     let mut running = true;
     while running {
         for event in event_pump.poll_iter() {
@@ -122,13 +127,32 @@ fn main() -> Result<()> {
                 Event::MouseMotion { x, y, .. } => {
                     app.handle_mouse_move(x, y);
                 }
-                Event::MouseWheel { x, y, direction, .. } => {
+                Event::KeyDown {
+                    keycode,
+                    keymod,
+                    repeat,
+                    ..
+                } => {
+                    let shift = keymod.intersects(Mod::LSHIFT | Mod::RSHIFT);
+                    app.handle_key_down(keycode, shift, repeat);
+                }
+                Event::TextInput { text, .. } => {
+                    app.handle_text_input(&text);
+                }
+                Event::MouseWheel {
+                    x,
+                    y,
+                    direction,
+                    mouse_x,
+                    mouse_y,
+                    ..
+                } => {
                     let (dx, dy) = match direction {
                         MouseWheelDirection::Normal => (x as f32 * 40.0, -y as f32 * 40.0),
                         MouseWheelDirection::Flipped => (-x as f32 * 40.0, y as f32 * 40.0),
                         _ => (x as f32 * 40.0, -y as f32 * 40.0),
                     };
-                    app.handle_wheel(dx, dy);
+                    app.handle_wheel(dx, dy, mouse_x, mouse_y);
                 }
                 _ => {}
             }
@@ -140,12 +164,22 @@ fn main() -> Result<()> {
             let _ = req.reply.send(response);
         }
 
+        // Reflect the CSS `cursor` of the element under the pointer.
+        if app.cursor_name != applied_cursor {
+            applied_cursor = app.cursor_name.clone();
+            if let Ok(cursor) = Cursor::from_system(system_cursor(&applied_cursor)) {
+                cursor.set();
+                active_cursor = Some(cursor);
+            }
+        }
+
         // Advance CSS animations and transitions.
         app.tick_animations();
 
         if app.dirty {
             app.relayout();
         }
+        app.register_web_fonts(&mut renderer);
 
         renderer.render(&app.layout, &app.ctx, app.scroll_y);
 
@@ -203,6 +237,12 @@ struct App {
     last_click_at: Option<Instant>,
     last_click_target: Option<usize>,
     dirty: bool,
+    /// Directory of the loaded document, used to resolve relative links.
+    base_dir: Option<PathBuf>,
+    /// Web fonts (@font-face) that still need handing to the renderer.
+    fonts_dirty: bool,
+    /// CSS `cursor` under the pointer, applied to the OS cursor.
+    cursor_name: String,
 }
 
 impl App {
@@ -258,8 +298,36 @@ impl App {
             drag_start: (0.0, 0.0),
             last_click_at: None,
             last_click_target: None,
+            base_dir,
+            fonts_dirty: true,
+            cursor_name: "default".to_string(),
             dirty: false,
         })
+    }
+
+    /// Load `@font-face` sources so the renderer can use them.
+    fn register_web_fonts(&mut self, renderer: &mut render::Renderer) {
+        if !self.fonts_dirty {
+            return;
+        }
+        self.fonts_dirty = false;
+        for sheet in &self.stylesheets {
+            for face in &sheet.font_faces {
+                let Some(url) = sdl2htmlmaniac::assets::extract_urls(&face.src).into_iter().next() else {
+                    continue;
+                };
+                if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("//") {
+                    continue; // Remote fonts are out of scope.
+                }
+                let path = match &self.base_dir {
+                    Some(dir) => dir.join(&url),
+                    None => PathBuf::from(&url),
+                };
+                if let Ok(data) = std::fs::read(&path) {
+                    renderer.register_font_face(&face.family, data);
+                }
+            }
+        }
     }
 
     /// Recompute the layout tree from the DOM and stylesheets.
@@ -396,8 +464,12 @@ impl App {
         }
     }
 
-    fn handle_wheel(&mut self, dx: f32, dy: f32) {
-        self.scroll_by(dy);
+    fn handle_wheel(&mut self, dx: f32, dy: f32, mouse_x: i32, mouse_y: i32) {
+        // Scroll the innermost scrollable container under the pointer, else the
+        // document itself.
+        if !self.scroll_inner_at(mouse_x, mouse_y, dy) {
+            self.scroll_by(dy);
+        }
         // Dispatch wheel event on hovered/pointed element if any.
         if let Some(ref el) = self.hovered_element.clone() {
             self.dispatch_event("wheel", el);
@@ -409,9 +481,48 @@ impl App {
         let _ = dx;
     }
 
+    /// Scroll the nearest `overflow: auto|scroll` container under the pointer.
+    /// Returns false when the document itself should scroll instead.
+    fn scroll_inner_at(&mut self, x: i32, y: i32, dy: f32) -> bool {
+        let content_y = y as f32 + self.scroll_y;
+        let Some((key, overflow, current)) =
+            find_scroll_container(&self.layout, x as f32, content_y, &self.ctx)
+        else {
+            return false;
+        };
+        let next = (current - dy).clamp(0.0, overflow);
+        if (next - current).abs() <= 0.5 {
+            return true;
+        }
+        self.ctx.inner_scroll.borrow_mut().insert(key, next);
+        self.dirty = true;
+        true
+    }
+
     fn target_at(&self, x: i32, y: i32) -> Option<html::Handle> {
         let content_y = y as f32 + self.scroll_y;
         pick_box(&self.layout, x as f32, content_y).map(|b| b.element.clone())
+    }
+
+    /// Scroll so the element with the given `id` (or `<a name>`) is visible.
+    fn scroll_to_fragment(&mut self, fragment: &str) {
+        let wanted = fragment.trim().to_string();
+        if wanted.is_empty() {
+            return;
+        }
+        let target = html::find_all(&self.dom.document, &|h: &html::Handle| {
+            html::get_id(h).as_deref() == Some(wanted.as_str())
+                || (html::tag_name(h).as_deref() == Some("a")
+                    && html::get_attribute(h, "name").as_deref() == Some(wanted.as_str()))
+        })
+        .into_iter()
+        .next();
+        if let Some(target) = target {
+            if let Some(layout_box) = find_box_by_element(&self.layout, &target) {
+                self.scroll_y = layout_box.rect.origin.y.clamp(0.0, self.max_scroll_y.max(0.0));
+                self.dirty = true;
+            }
+        }
     }
 
     fn dispatch_event(&mut self, event: &str, element: &html::Handle) {
@@ -584,6 +695,7 @@ impl App {
         }
 
         // click if released over same/any target (simple model)
+        let clicked = target.clone();
         if let Some(ref t) = target {
             self.dispatch_event("click", t);
             // double click detection
@@ -601,6 +713,295 @@ impl App {
             }
         }
         self.active_element = None;
+
+        // Zero-script behaviours: disclosure widgets and links.
+        if let Some(element) = clicked {
+            self.activate_element(&element);
+        }
+    }
+
+    /// Elements that can take keyboard focus, in tab order.
+    fn focusable_elements(&self) -> Vec<html::Handle> {
+        html::find_all(&self.dom.document, &is_focusable)
+    }
+
+    /// Move keyboard focus, updating `:focus` styles and events.
+    fn focus_element(&mut self, element: Option<html::Handle>) {
+        let changed = match (&self.focused_element, &element) {
+            (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        if !changed {
+            return;
+        }
+        if let Some(old) = self.focused_element.clone() {
+            self.set_pseudo_overrides(&old, "focus", false);
+            self.dispatch_event("blur", &old);
+        }
+        self.focused_element = element.clone();
+        if let Some(new) = element {
+            self.set_pseudo_overrides(&new, "focus", true);
+            self.dispatch_event("focus", &new);
+            self.scroll_into_view(&new);
+        }
+        self.dirty = true;
+    }
+
+    fn handle_key_down(&mut self, keycode: Option<Keycode>, shift: bool, repeat: bool) {
+        let Some(key) = keycode else {
+            return;
+        };
+        match key {
+            Keycode::Tab => {
+                let list = self.focusable_elements();
+                if list.is_empty() {
+                    return;
+                }
+                let current = self
+                    .focused_element
+                    .as_ref()
+                    .and_then(|f| list.iter().position(|e| Rc::ptr_eq(e, f)));
+                let next = match (current, shift) {
+                    (Some(i), false) => (i + 1) % list.len(),
+                    (Some(i), true) => (i + list.len() - 1) % list.len(),
+                    (None, false) => 0,
+                    (None, true) => list.len() - 1,
+                };
+                self.focus_element(Some(list[next].clone()));
+            }
+            Keycode::Return | Keycode::KpEnter => {
+                if let Some(focused) = self.focused_element.clone() {
+                    self.activate_element(&focused);
+                }
+            }
+            Keycode::Space => {
+                if let Some(focused) = self.focused_element.clone() {
+                    if is_checkable(&focused) {
+                        self.toggle_checked(&focused);
+                    } else if html::tag_name(&focused).as_deref() == Some("summary") {
+                        self.activate_element(&focused);
+                    } else if is_text_input(&focused) {
+                        self.edit_text_input(&focused, " ");
+                    } else {
+                        self.activate_element(&focused);
+                    }
+                }
+            }
+            Keycode::Backspace => {
+                if let Some(focused) = self.focused_element.clone() {
+                    if is_text_input(&focused) {
+                        self.backspace_text_input(&focused);
+                    }
+                }
+            }
+            Keycode::Escape => {
+                self.focus_element(None);
+            }
+            Keycode::Up | Keycode::Down | Keycode::PageDown | Keycode::PageUp | Keycode::Home
+            | Keycode::End => {
+                let page = self.ctx.viewport_height * 0.9;
+                let delta = match key {
+                    Keycode::Up => 60.0,
+                    Keycode::Down => -60.0,
+                    Keycode::PageUp => page,
+                    Keycode::PageDown => -page,
+                    Keycode::Home => f32::MAX,
+                    _ => -f32::MAX,
+                };
+                let target = (self.scroll_y - delta).clamp(0.0, self.max_scroll_y.max(0.0));
+                if (target - self.scroll_y).abs() > 0.01 {
+                    self.scroll_y = target;
+                    self.dirty = true;
+                }
+            }
+            _ => {
+                let _ = repeat;
+            }
+        }
+    }
+
+    /// Printable text arriving from the platform input method.
+    fn handle_text_input(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(focused) = self.focused_element.clone() else {
+            return;
+        };
+        if !is_text_input(&focused) {
+            return;
+        }
+        self.edit_text_input(&focused, text);
+    }
+
+    fn edit_text_input(&mut self, element: &html::Handle, text: &str) {
+        let mut value = html::get_attribute(element, "value").unwrap_or_default();
+        for ch in text.chars() {
+            if !ch.is_control() {
+                value.push(ch);
+            }
+        }
+        set_dom_attribute(element, "value", &value);
+        self.dispatch_event("input", element);
+        self.dirty = true;
+    }
+
+    fn backspace_text_input(&mut self, element: &html::Handle) {
+        let mut value = html::get_attribute(element, "value").unwrap_or_default();
+        if value.pop().is_none() {
+            return;
+        }
+        set_dom_attribute(element, "value", &value);
+        self.dispatch_event("input", element);
+        self.dirty = true;
+    }
+
+    /// Toggle a checkbox, or select a radio button within its group.
+    fn toggle_checked(&mut self, element: &html::Handle) {
+        let input_type = html::get_attribute(element, "type")
+            .unwrap_or_else(|| "text".to_string())
+            .to_lowercase();
+        if input_type == "radio" {
+            let name = html::get_attribute(element, "name");
+            let group: Vec<html::Handle> = match (&name, html::element_parent_handle(element)) {
+                (Some(name), Some(parent)) => html::find_all(&parent, &|h: &html::Handle| {
+                    html::tag_name(h).as_deref() == Some("input")
+                        && html::get_attribute(h, "type")
+                            .map(|t| t.eq_ignore_ascii_case("radio"))
+                            .unwrap_or(false)
+                        && html::get_attribute(h, "name").as_deref() == Some(name.as_str())
+                }),
+                _ => vec![element.clone()],
+            };
+            for other in group {
+                if Rc::ptr_eq(&other, element) {
+                    set_dom_attribute(&other, "checked", "");
+                } else {
+                    remove_dom_attribute(&other, "checked");
+                }
+            }
+        } else if html::get_attribute(element, "checked").is_some() {
+            remove_dom_attribute(element, "checked");
+        } else {
+            set_dom_attribute(element, "checked", "");
+        }
+        self.dispatch_event("change", element);
+        self.dirty = true;
+    }
+
+    /// Scroll the page minimally so `element` is inside the viewport.
+    fn scroll_into_view(&mut self, element: &html::Handle) {
+        let Some(layout_box) = find_box_by_element(&self.layout, element) else {
+            return;
+        };
+        let top = layout_box.rect.origin.y;
+        let bottom = top + layout_box.rect.size.height;
+        let view_h = self.ctx.viewport_height;
+        let new_scroll = if top < self.scroll_y {
+            top
+        } else if bottom > self.scroll_y + view_h {
+            bottom - view_h
+        } else {
+            return;
+        };
+        let target = new_scroll.clamp(0.0, self.max_scroll_y.max(0.0));
+        if (target - self.scroll_y).abs() > 0.01 {
+            self.scroll_y = target;
+            self.dirty = true;
+        }
+    }
+
+    /// Default actions of `<summary>`, `<a href>`, buttons and checkboxes.
+    fn activate_element(&mut self, element: &html::Handle) {
+        let element = element.clone();
+
+        // Checkboxes and radios toggle without any script.
+        if is_checkable(&element) {
+            self.toggle_checked(&element);
+        }
+
+        // `<label>` forwards activation to the control it labels.
+        if let Some(label) = closest_ancestor(&element, &|h: &html::Handle| {
+            html::tag_name(h).as_deref() == Some("label")
+        }) {
+            let mut control: Option<html::Handle> = None;
+            if let Some(target_id) = html::get_attribute(&label, "for") {
+                let target_id = target_id.trim().to_string();
+                control = html::find_all(&self.dom.document, &|h: &html::Handle| {
+                    html::get_id(h).as_deref() == Some(target_id.as_str())
+                })
+                .into_iter()
+                .next();
+            }
+            if control.is_none() {
+                control = html::find_all(&label, &|h: &html::Handle| {
+                    is_checkable(h) || is_text_input(h)
+                })
+                .into_iter()
+                .next();
+            }
+            if let Some(control) = control {
+                if !Rc::ptr_eq(&control, &element) {
+                    if is_checkable(&control) {
+                        self.toggle_checked(&control);
+                    }
+                    self.focus_element(Some(control));
+                }
+            }
+        }
+        // <summary> toggles the [open] state of its <details> ancestor.
+        if let Some(summary) = closest_ancestor(&element, &|h: &html::Handle| {
+            html::tag_name(h).as_deref() == Some("summary")
+        }) {
+            if let Some(details) = closest_ancestor(&summary, &|h: &html::Handle| {
+                html::tag_name(h).as_deref() == Some("details")
+            }) {
+                if html::get_attribute(&details, "open").is_some() {
+                    remove_dom_attribute(&details, "open");
+                } else {
+                    set_dom_attribute(&details, "open", "");
+                }
+                self.dirty = true;
+            }
+        }
+
+        // <a href> — in-page anchors scroll, local files navigate.
+        if let Some(link) = closest_ancestor(&element, &|h: &html::Handle| {
+            html::tag_name(h).as_deref() == Some("a")
+        }) {
+            if let Some(href) = html::get_attribute(&link, "href") {
+                let href = href.trim().to_string();
+                if let Some(fragment) = href.strip_prefix('#') {
+                    self.scroll_to_fragment(fragment);
+                } else if !href.is_empty()
+                    && !href.contains("://")
+                    && !href.starts_with("mailto:")
+                    && !href.starts_with("javascript:")
+                    && !href.starts_with("tel:")
+                {
+                    let (file_part, fragment) = match href.split_once('#') {
+                        Some((file, frag)) => (file.to_string(), Some(frag.to_string())),
+                        None => (href.clone(), None),
+                    };
+                    if !file_part.is_empty() {
+                        let path = match &self.base_dir {
+                            Some(dir) => dir.join(&file_part),
+                            None => PathBuf::from(&file_part),
+                        };
+                        if path.exists() {
+                            let target = path.to_string_lossy().to_string();
+                            let _ = self.handle_command(Command::Navigate { url: target });
+                            if let Some(fragment) = fragment {
+                                self.scroll_to_fragment(&fragment);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
     }
 
     /// Handle mouse motion: update :hover state and apply hover rules.
@@ -643,6 +1044,13 @@ impl App {
         let old = self.hovered_element.clone();
         self.hovered_element = target.clone();
 
+        // CSS `cursor` follows the topmost element under the pointer.
+        self.cursor_name = target
+            .as_ref()
+            .and_then(|el| find_box_by_element(&self.layout, el))
+            .map(|b| b.style.cursor.clone())
+            .unwrap_or_else(|| "default".to_string());
+
         if let Some(ref old_el) = old {
             self.set_pseudo_overrides(old_el, "hover", false);
             self.dispatch_event("mouseleave", old_el);
@@ -677,6 +1085,9 @@ impl App {
         let mut out: Vec<(String, String)> = Vec::new();
         for sheet in &self.stylesheets {
             for rule in &sheet.rules {
+                if rule.pseudo.is_some() {
+                    continue;
+                }
                 let mut matches = false;
                 for sel in &rule.selectors {
                     if selector_matches_pseudo(sel, element, &siblings, index, pseudo) {
@@ -755,6 +1166,7 @@ impl App {
             return;
         };
         let element = target.element.clone();
+
         // Clicking a <video> toggles playback (mpv-backed when available).
         if html::tag_name(&element).as_deref() == Some("video") {
             if let Some(src) = html::get_attribute(&element, "src").or_else(|| {
@@ -964,6 +1376,44 @@ fn pick_box(root: &LayoutBox, x: f32, y: f32) -> Option<&LayoutBox> {
     Some(root)
 }
 
+/// Deepest `overflow: auto|scroll` box under `(x, y)` that has hidden content.
+/// Returns (element key, maximum scroll, current scroll).
+fn find_scroll_container(
+    root: &LayoutBox,
+    x: f32,
+    y: f32,
+    ctx: &LayoutContext,
+) -> Option<(usize, f32, f32)> {
+    if !root.rect.contains(PixelPoint::new(x, y)) {
+        return None;
+    }
+    for child in root.children.iter().rev() {
+        if let Some(found) = find_scroll_container(child, x, y, ctx) {
+            return Some(found);
+        }
+    }
+    let scrolls = matches!(root.style.overflow_y, Overflow::Auto | Overflow::Scroll)
+        || matches!(root.style.overflow, Overflow::Auto | Overflow::Scroll);
+    if !scrolls {
+        return None;
+    }
+    let content = root.content_rect(ctx);
+    let bottom = root
+        .children
+        .iter()
+        .map(|c| c.rect.max_y())
+        .fold(content.origin.y, f32::max);
+    let overflow = (bottom - content.max_y()).max(0.0);
+    if overflow <= 1.0 {
+        return None;
+    }
+    Some((
+        Rc::as_ptr(&root.element) as usize,
+        overflow,
+        root.scroll_top,
+    ))
+}
+
 /// Maximum bottom edge across the layout tree (used for scroll bounds).
 fn max_bottom(root: &LayoutBox) -> f32 {
     let mut m = root.rect.max_y();
@@ -975,13 +1425,13 @@ fn max_bottom(root: &LayoutBox) -> f32 {
 
 /// Check if a selector matches an element in a pseudo-state context.
 fn selector_matches_pseudo(
-    selector: &crate::css::parser::Selector,
+    selector: &sdl2htmlmaniac::css::parser::Selector,
     element: &html::Handle,
     siblings: &[html::Handle],
     index: usize,
     pseudo: &str,
 ) -> bool {
-    use crate::css::parser::{Selector, SimpleSelector};
+    use sdl2htmlmaniac::css::parser::{Selector, SimpleSelector};
 
     if let Selector::PseudoClass(inner, p) = selector {
         if p == pseudo {
@@ -1023,12 +1473,12 @@ fn selector_matches_pseudo(
 }
 
 fn selector_matches_base(
-    selector: &crate::css::parser::Selector,
+    selector: &sdl2htmlmaniac::css::parser::Selector,
     element: &html::Handle,
     siblings: &[html::Handle],
     index: usize,
 ) -> bool {
-    use crate::css::parser::Selector;
+    use sdl2htmlmaniac::css::parser::Selector;
     match selector {
         Selector::Universal => true,
         Selector::Type(tag) => html::tag_name(element).as_deref() == Some(tag.as_str()),
@@ -1052,17 +1502,17 @@ fn selector_matches_base(
             }
             false
         }
-        _ => crate::css::matches_selector(element, &simple_selector_fallback(selector), siblings, index),
+        _ => sdl2htmlmaniac::css::matches_selector(element, &simple_selector_fallback(selector), siblings, index),
     }
 }
 
 fn simple_matches(
-    selector: &crate::css::parser::SimpleSelector,
+    selector: &sdl2htmlmaniac::css::parser::SimpleSelector,
     element: &html::Handle,
     _siblings: &[html::Handle],
     _index: usize,
 ) -> bool {
-    use crate::css::parser::SimpleSelector;
+    use sdl2htmlmaniac::css::parser::SimpleSelector;
     match selector {
         SimpleSelector::Universal => true,
         SimpleSelector::Type(tag) => html::tag_name(element).as_deref() == Some(tag.as_str()),
@@ -1083,8 +1533,8 @@ fn simple_matches(
     }
 }
 
-fn simple_selector_fallback(sel: &crate::css::parser::Selector) -> String {
-    use crate::css::parser::Selector;
+fn simple_selector_fallback(sel: &sdl2htmlmaniac::css::parser::Selector) -> String {
+    use sdl2htmlmaniac::css::parser::Selector;
     match sel {
         Selector::Type(t) => t.clone(),
         Selector::Class(c) => format!(".{}", c),
@@ -1145,6 +1595,14 @@ fn save_screenshot(canvas: &mut sdl2::render::Canvas<sdl2::video::Window>, path:
         )
         .map_err(|e| anyhow!("cannot read framebuffer: {}", e))?;
 
+    let lower = path.to_lowercase();
+    if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        // ABGR8888 in little-endian memory is already R,G,B,A byte order.
+        image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
+            .map_err(|e| anyhow!("cannot save screenshot: {}", e))?;
+        return Ok(());
+    }
+
     let mut surface = Surface::new(width, height, PixelFormatEnum::ABGR8888)
         .map_err(|e| anyhow!("cannot create surface: {}", e))?;
     surface.with_lock_mut(|buffer| {
@@ -1154,6 +1612,114 @@ fn save_screenshot(canvas: &mut sdl2::render::Canvas<sdl2::video::Window>, path:
         .save_bmp(path)
         .map_err(|e| anyhow!("cannot save screenshot: {}", e))?;
     Ok(())
+}
+
+/// Map a CSS `cursor` keyword to an SDL system cursor.
+fn system_cursor(name: &str) -> SystemCursor {
+    match name.trim().to_lowercase().as_str() {
+        "pointer" | "hand" => SystemCursor::Hand,
+        "text" | "vertical-text" => SystemCursor::IBeam,
+        "move" | "all-scroll" | "grab" | "grabbing" => SystemCursor::SizeAll,
+        "wait" | "progress" => SystemCursor::Wait,
+        "not-allowed" | "no-drop" => SystemCursor::No,
+        "crosshair" => SystemCursor::Crosshair,
+        "n-resize" | "s-resize" | "ns-resize" | "row-resize" => SystemCursor::SizeNS,
+        "e-resize" | "w-resize" | "ew-resize" | "col-resize" => SystemCursor::SizeWE,
+        "nw-resize" | "se-resize" | "nwse-resize" => SystemCursor::SizeNWSE,
+        "ne-resize" | "sw-resize" | "nesw-resize" => SystemCursor::SizeNESW,
+        _ => SystemCursor::Arrow,
+    }
+}
+
+/// Whether an element participates in the tab order by default.
+fn is_focusable(handle: &html::Handle) -> bool {
+    if html::get_attribute(handle, "disabled").is_some() {
+        return false;
+    }
+    if let Some(tabindex) = html::get_attribute(handle, "tabindex") {
+        if tabindex.trim().parse::<i32>().map(|v| v < 0).unwrap_or(false) {
+            return false;
+        }
+        return true;
+    }
+    if is_text_input(handle) || is_checkable(handle) {
+        return true;
+    }
+    if matches!(
+        html::tag_name(handle).as_deref(),
+        Some("a") | Some("area")
+    ) {
+        return html::get_attribute(handle, "href").is_some();
+    }
+    matches!(
+        html::tag_name(handle).as_deref(),
+        Some("button")
+            | Some("select")
+            | Some("textarea")
+            | Some("summary")
+            | Some("details")
+            | Some("audio")
+            | Some("video")
+    )
+}
+
+/// Text-entry controls that accept typed characters.
+fn is_text_input(handle: &html::Handle) -> bool {
+    match html::tag_name(handle).as_deref() {
+        Some("textarea") => true,
+        Some("input") => {
+            let input_type = html::get_attribute(handle, "type")
+                .unwrap_or_else(|| "text".to_string())
+                .to_lowercase();
+            matches!(
+                input_type.as_str(),
+                "text" | "search" | "email" | "url" | "tel" | "password" | "number" | "date"
+                    | "datetime-local" | "month" | "week" | "time" | "color" | ""
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Checkbox/radio style toggles.
+fn is_checkable(handle: &html::Handle) -> bool {
+    if html::tag_name(handle).as_deref() != Some("input") {
+        return false;
+    }
+    matches!(
+        html::get_attribute(handle, "type")
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str(),
+        "checkbox" | "radio"
+    )
+}
+
+/// Walk up from `element` (inclusive) to the nearest matching ancestor.
+fn closest_ancestor<F>(element: &html::Handle, pred: &F) -> Option<html::Handle>
+where
+    F: Fn(&html::Handle) -> bool,
+{
+    let mut current = Some(element.clone());
+    while let Some(node) = current {
+        if pred(&node) {
+            return Some(node);
+        }
+        current = html::element_parent_handle(&node);
+    }
+    None
+}
+
+/// Remove an attribute from a DOM element.
+fn remove_dom_attribute(element: &html::Handle, name: &str) {
+    use markup5ever::LocalName;
+    use markup5ever_rcdom::NodeData;
+
+    if let NodeData::Element { attrs, .. } = &element.data {
+        let local: LocalName = name.to_lowercase().as_str().into();
+        let mut borrowed = attrs.borrow_mut();
+        borrowed.retain(|a| a.name.local != local);
+    }
 }
 
 /// Set (or replace) an HTML attribute on a DOM element.

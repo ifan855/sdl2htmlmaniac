@@ -13,7 +13,7 @@ use markup5ever_rcdom::Handle;
 
 use crate::css::{
     compute_style, AlignItems, BoxSizing, ComputedStyle, CssVariables, Display, FlexDirection,
-    JustifyContent, Length, Position,
+    JustifyContent, Length, Overflow, Position,
 };
 use crate::css::parser::StyleSheet;
 pub(crate) mod inline;
@@ -52,6 +52,9 @@ pub struct LayoutContext {
     pub style_overrides: HashMap<usize, Vec<(String, String)>>,
     /// Shared resource cache for images/SVG/video.
     pub assets: Rc<RefCell<AssetStore>>,
+    /// Scroll offsets of `overflow: auto|scroll` boxes, keyed by element
+    /// pointer. Filled in by the UI layer and read during layout.
+    pub inner_scroll: Rc<RefCell<HashMap<usize, f32>>>,
 }
 
 impl Default for LayoutContext {
@@ -62,6 +65,7 @@ impl Default for LayoutContext {
             root_font_size: 16.0,
             style_overrides: HashMap::new(),
             assets: Rc::new(RefCell::new(AssetStore::new(None))),
+            inner_scroll: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 }
@@ -89,6 +93,12 @@ pub struct LayoutBox {
     pub background_image: Option<Rc<DecodedImage>>,
     /// List marker text to draw for `display: list-item`.
     pub list_marker: Option<String>,
+    /// Containing block used to clamp `position: sticky` (nearest scrollport).
+    pub sticky_container: Option<PixelRect>,
+    /// Vertical scroll offset applied to this box's children.
+    pub scroll_top: f32,
+    /// Text run is a form control placeholder (painted grey by the renderer).
+    pub placeholder: bool,
 }
 
 impl LayoutBox {
@@ -109,6 +119,9 @@ impl LayoutBox {
             replaced_image: None,
             background_image: None,
             list_marker: None,
+            sticky_container: None,
+            scroll_top: 0.0,
+            placeholder: false,
         }
     }
 }
@@ -390,8 +403,13 @@ pub fn layout_document(
         .or_else(|| html::find_first_by_tag(document, "html"))
         .unwrap_or_else(|| document.clone());
 
-    let mut all_sheets = std::vec![crate::css::ua_stylesheet_parsed().clone()];
-    all_sheets.extend_from_slice(stylesheets);
+    // Resolve `@media` queries against the current viewport once, so every
+    // downstream style computation sees only the rules that apply.
+    let media_env = crate::css::parser::MediaEnv::new(ctx.viewport_width, ctx.viewport_height);
+    let mut all_sheets = std::vec![crate::css::ua_stylesheet_parsed().filter_media(&media_env)];
+    for sheet in stylesheets {
+        all_sheets.push(sheet.filter_media(&media_env));
+    }
     let stylesheets = &all_sheets;
 
     let root_siblings = html::children(&root);
@@ -661,6 +679,10 @@ pub(crate) fn layout_element_box(
         rect.size = PixelSize::new(w, h);
         b.rect = rect;
         b.replaced_image = replaced.image;
+        if let Some(text) = replaced.text {
+            b.text_run = Some(text);
+            b.placeholder = replaced.placeholder;
+        }
         apply_positioning(&mut b, abspos_containing, ctx);
         return b;
     }
@@ -762,8 +784,45 @@ pub(crate) fn layout_element_box(
         b.rect.size.width = (right - b.rect.origin.x + pad_r + bor_r).max(0.0);
     }
 
+    // `overflow: auto|scroll` containers can be scrolled by the UI layer.
+    apply_inner_scroll(&mut b, ctx);
+
     apply_positioning(&mut b, abspos_containing, ctx);
     b
+}
+
+/// Clamp this box's stored scroll offset to its content extent.
+fn apply_inner_scroll(b: &mut LayoutBox, ctx: &LayoutContext) {
+    let scrolls = matches!(
+        b.style.overflow_y,
+        Overflow::Scroll | Overflow::Auto | Overflow::Hidden
+    ) || matches!(b.style.overflow, Overflow::Scroll | Overflow::Auto | Overflow::Hidden);
+    if !scrolls || b.children.is_empty() {
+        return;
+    }
+    let content = b.content_rect(ctx);
+    let bottom = b
+        .children
+        .iter()
+        .map(|c| c.rect.max_y())
+        .fold(content.origin.y, f32::max);
+    let overflow = (bottom - content.max_y()).max(0.0);
+    let key = Rc::as_ptr(&b.element) as usize;
+    let wanted = ctx
+        .inner_scroll
+        .borrow()
+        .get(&key)
+        .copied()
+        .unwrap_or(0.0);
+    if overflow <= 0.5 {
+        b.scroll_top = 0.0;
+        return;
+    }
+    b.scroll_top = wanted.clamp(0.0, overflow);
+    if (b.scroll_top - wanted).abs() > 0.5 {
+        // Keep the stored offset in range so it cannot drift.
+        ctx.inner_scroll.borrow_mut().insert(key, b.scroll_top);
+    }
 }
 
 /// Padding box of a box (used as the containing block for absolute children).
@@ -780,15 +839,29 @@ fn padding_box(b: &LayoutBox, ctx: &LayoutContext) -> PixelRect {
     )
 }
 
-/// Apply `position: relative` / `position: absolute` offsets.
+/// Apply `position: relative` / `absolute` / `fixed` / `sticky` offsets.
 fn apply_positioning(b: &mut LayoutBox, containing: PixelRect, ctx: &LayoutContext) {
+    // `sticky` keeps its static position and is clamped at paint time.
+    if b.style.position == Position::Sticky {
+        b.sticky_container = Some(containing);
+        return;
+    }
     if b.style.position == Position::Static {
         return;
     }
     let f = b.font_px(ctx);
+    // `position: fixed` resolves against the viewport, not an ancestor.
+    let containing = if b.style.position == Position::Fixed {
+        PixelRect::new(
+            PixelPoint::new(0.0, 0.0),
+            PixelSize::new(ctx.viewport_width, ctx.viewport_height),
+        )
+    } else {
+        containing
+    };
     let cw = containing.width();
     let ch = containing.height();
-    let is_abs = b.style.position == Position::Absolute;
+    let is_abs = matches!(b.style.position, Position::Absolute | Position::Fixed);
     let left = if matches!(b.style.left, Length::Auto) { None } else { Some(resolve(b.style.left.clone(), f, ctx, cw)) };
     let right = if matches!(b.style.right, Length::Auto) { None } else { Some(resolve(b.style.right.clone(), f, ctx, cw)) };
     let top = if matches!(b.style.top, Length::Auto) { None } else { Some(resolve(b.style.top.clone(), f, ctx, ch)) };
@@ -1048,7 +1121,31 @@ fn layout_flex_container(
         .iter()
         .map(|i| i.base_size + i.margin_main_start + i.margin_main_end)
         .sum();
-    let free_space = container_main_size - total_main_size_final;
+    // `gap` / `row-gap` / `column-gap` apply to flex containers too.
+    let parent_font_px = parent_style.font_size.to_px(
+        ctx.root_font_size,
+        ctx.root_font_size,
+        ctx.viewport_width,
+        ctx.viewport_height,
+        container_width,
+    );
+    let main_gap = if is_row {
+        resolve(
+            parent_style.grid_column_gap.clone(),
+            parent_font_px,
+            ctx,
+            container_width,
+        )
+    } else {
+        resolve(
+            parent_style.grid_gap.clone(),
+            parent_font_px,
+            ctx,
+            container_height,
+        )
+    };
+    let total_gap = main_gap * items.len().saturating_sub(1) as f32;
+    let free_space = (container_main_size - total_main_size_final - total_gap).max(0.0);
 
     let main_offset = match parent_style.justify_content {
         JustifyContent::FlexStart => 0.0,
@@ -1084,6 +1181,12 @@ fn layout_flex_container(
 
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
+            // Container gap goes between items, before justify-content spacing.
+            if is_row {
+                current_main += main_gap;
+            } else {
+                current_main_y += main_gap;
+            }
             match parent_style.justify_content {
                 JustifyContent::SpaceBetween => {
                     if is_row {
@@ -1215,12 +1318,6 @@ fn layout_grid_container(
     parent_vars: &CssVariables,
     abspos_containing: PixelRect,
 ) -> Vec<LayoutBox> {
-    // Parse grid template
-    let columns = parse_grid_template(&parent_style.grid_template_columns);
-    let rows = parse_grid_template(&parent_style.grid_template_rows);
-
-    let num_columns = columns.len().max(1);
-
     let container_width = content_rect.width();
     let container_height = content_rect.height();
     let parent_font_px = parent_style.font_size.to_px(
@@ -1253,178 +1350,716 @@ fn layout_grid_container(
         }
         visible.push((child.clone(), style, vars));
     }
+    if visible.is_empty() {
+        return Vec::new();
+    }
 
-    let num_items = visible.len();
-    let needed_rows = num_items.div_ceil(num_columns).max(1);
+    let areas = parse_grid_areas(&parent_style.grid_template_areas);
+    let mut columns = parse_grid_template(
+        &parent_style.grid_template_columns,
+        ctx,
+        parent_font_px,
+        container_width,
+        col_gap,
+    );
+    let mut rows = parse_grid_template(
+        &parent_style.grid_template_rows,
+        ctx,
+        parent_font_px,
+        container_height,
+        row_gap,
+    );
+    let implicit_rows = parse_grid_template(
+        &parent_style.grid_auto_rows,
+        ctx,
+        parent_font_px,
+        container_height,
+        row_gap,
+    );
+    let implicit_columns = parse_grid_template(
+        &parent_style.grid_auto_columns,
+        ctx,
+        parent_font_px,
+        container_width,
+        col_gap,
+    );
 
-    // Column track sizes.
-    let total_gap_width = col_gap * (num_columns.saturating_sub(1)) as f32;
-    let available_width = (container_width - total_gap_width).max(0.0);
+    // --- item placement -----------------------------------------------------
+    let mut placements: Vec<GridPlacement> = visible
+        .iter()
+        .map(|(_, style, _)| parse_item_placement(style, &areas))
+        .collect();
+
+    let mut num_columns = columns.len().max(1);
+    for placement in &placements {
+        if let Some(col) = placement.col {
+            num_columns = num_columns.max(col + placement.col_span.max(1));
+        }
+    }
+
+    let flow = parent_style.grid_auto_flow.to_lowercase();
+    let dense = flow.contains("dense");
+
+    let mut used: Vec<Vec<bool>> = Vec::new();
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+
+    for placement in placements.iter_mut() {
+        let cs = placement.col_span.max(1);
+        let rs = placement.row_span.max(1);
+        match (placement.col, placement.row) {
+            (Some(col), Some(row)) => {
+                grid_mark(&mut used, row, col, rs, cs, num_columns);
+            }
+            (Some(col), None) => {
+                let mut row = if dense { 0 } else { cursor_row };
+                while !grid_fits(&used, row, col, rs, cs) {
+                    row += 1;
+                }
+                placement.row = Some(row);
+                grid_mark(&mut used, row, col, rs, cs, num_columns);
+            }
+            (None, row_hint) => {
+                let mut row = row_hint.or(if dense { None } else { Some(cursor_row) }).unwrap_or(0);
+                let mut col = if dense || row_hint.is_none() { 0 } else { cursor_col };
+                if row_hint.is_some() && !dense && col >= num_columns {
+                    col = 0;
+                }
+                loop {
+                    if col + cs > num_columns {
+                        row += 1;
+                        col = 0;
+                        continue;
+                    }
+                    if grid_fits(&used, row, col, rs, cs) {
+                        break;
+                    }
+                    col += 1;
+                }
+                placement.row = Some(row);
+                placement.col = Some(col);
+                grid_mark(&mut used, row, col, rs, cs, num_columns);
+                if row_hint.is_none() {
+                    cursor_row = row;
+                    cursor_col = col + cs;
+                    if cursor_col >= num_columns {
+                        cursor_row += 1;
+                        cursor_col = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // Implicit tracks created by placement.
+    let needed_rows = used.len().max(rows.len()).max(1);
+    let explicit_row_count = rows.len();
+    while rows.len() < needed_rows {
+        let implicit_index = rows.len() - explicit_row_count;
+        rows.push(
+            implicit_rows
+                .get(implicit_index)
+                .cloned()
+                .unwrap_or(GridTrack::Auto),
+        );
+    }
+    let explicit_col_count = columns.len();
+    while columns.len() < num_columns {
+        let implicit_index = columns.len() - explicit_col_count;
+        columns.push(
+            implicit_columns
+                .get(implicit_index)
+                .cloned()
+                .unwrap_or(GridTrack::Auto),
+        );
+    }
+
+    // --- track sizing -------------------------------------------------------
+    let total_col_gap = col_gap * (num_columns.saturating_sub(1)) as f32;
+    let available_width = (container_width - total_col_gap).max(0.0);
     let col_sizes = resolve_track_sizes(&columns, available_width, num_columns);
 
-    // Row track sizes: explicit rows resolve against the container height,
-    // implicit rows (and "auto" tracks) size to their content.
-    let mut row_track_count = rows.len().max(needed_rows);
-    if row_track_count == 0 {
-        row_track_count = 1;
-    }
-
-    // Group items by row index for content-based sizing.
-    let mut row_items: Vec<Vec<usize>> = vec![Vec::new(); row_track_count];
-    for (idx, (_, style, _)) in visible.iter().enumerate() {
-        let row_idx = idx / num_columns;
-        if row_idx < row_track_count {
-            row_items[row_idx].push(idx);
-        }
-        let _ = style;
-    }
-
+    let row_track_count = rows.len().max(1);
+    let total_row_gap = row_gap * (row_track_count.saturating_sub(1)) as f32;
+    let available_height = (container_height - total_row_gap).max(0.0);
     let mut row_sizes: Vec<f32> = Vec::with_capacity(row_track_count);
-    for (row_idx, row_items_in_row) in row_items.iter().enumerate() {
-        let track = rows.get(row_idx).copied();
-        match track {
-            Some(GridTrack::Auto) | None => {
-                // Content-based: max intrinsic height of items in this row.
-                let mut size = 0.0f32;
-                for &item_idx in row_items_in_row {
-                    let (element, style, vars) = &visible[item_idx];
-                    let width = col_sizes
-                        .get(item_idx % num_columns)
-                        .copied()
-                        .unwrap_or(0.0);
-                    let h = estimated_border_height(element, style, vars, ctx, stylesheets, width);
-                    size = size.max(h);
+    for (row_idx, track) in rows.iter().enumerate() {
+        if matches!(track, GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent) {
+            // Content-sized row: tallest item that starts in this row.
+            let mut size = 0.0f32;
+            for (item_idx, placement) in placements.iter().enumerate() {
+                if placement.row != Some(row_idx) {
+                    continue;
                 }
-                row_sizes.push(size);
+                let (element, style, vars) = &visible[item_idx];
+                let col = placement.col.unwrap_or(0);
+                let width = span_size(&col_sizes, col, placement.col_span.max(1), col_gap);
+                let h = estimated_border_height(element, style, vars, ctx, stylesheets, width);
+                size = size.max(h);
             }
-            Some(track) => {
-                let total_gap_height = row_gap * (row_track_count.saturating_sub(1)) as f32;
-                let available_height = (container_height - total_gap_height).max(0.0);
-                row_sizes.push(resolve_single_track(track, available_height));
+            row_sizes.push(size);
+        } else {
+            row_sizes.push(resolve_single_track(track, available_height));
+        }
+    }
+    // A row that only holds spanning items still needs some height.
+    for (row_idx, size) in row_sizes.iter_mut().enumerate() {
+        if *size > 0.0 {
+            continue;
+        }
+        for (item_idx, placement) in placements.iter().enumerate() {
+            if placement.row.unwrap_or(0) + placement.row_span.max(1) <= row_idx {
+                continue;
             }
+            if placement.row.unwrap_or(0) > row_idx {
+                continue;
+            }
+            if placement.row_span.max(1) <= 1 {
+                continue;
+            }
+            let (element, style, vars) = &visible[item_idx];
+            let col = placement.col.unwrap_or(0);
+            let width = span_size(&col_sizes, col, placement.col_span.max(1), col_gap);
+            let h = estimated_border_height(element, style, vars, ctx, stylesheets, width);
+            let span = placement.row_span.max(1) as f32;
+            *size = (*size).max(h / span);
         }
     }
 
-    // Compute track positions
     let col_positions = compute_track_positions(&col_sizes, content_rect.origin.x, col_gap);
     let row_positions = compute_track_positions(&row_sizes, content_rect.origin.y, row_gap);
 
-    // Place children in grid cells (auto-placement: row by row)
+    // --- build boxes --------------------------------------------------------
     let mut boxes = Vec::new();
     for (index, (child, style, vars)) in visible.iter().enumerate() {
-        let col_idx = index % num_columns;
-        let row_idx = index / num_columns;
-
-        if col_idx >= col_positions.len() || row_idx >= row_positions.len() {
-            continue; // Overflow
+        let placement = placements[index];
+        let col = placement.col.unwrap_or(0);
+        let row = placement.row.unwrap_or(0);
+        if col >= col_positions.len() || row >= row_positions.len() {
+            continue;
         }
-
-        let x = col_positions[col_idx];
-        let y = row_positions[row_idx];
-        let width = col_sizes[col_idx];
-        let height = row_sizes.get(row_idx).copied().unwrap_or(0.0);
-
+        let width = span_size(&col_sizes, col, placement.col_span.max(1), col_gap);
+        let height = span_size(&row_sizes, row, placement.row_span.max(1), row_gap);
         let layout_box = layout_element_box(
-            child, style.clone(), vars.clone(),
-            Rect::new(PixelPoint::new(x, y), PixelSize::new(width, height)),
-            ctx, stylesheets, abspos_containing, index, false, None,
+            child,
+            style.clone(),
+            vars.clone(),
+            Rect::new(
+                PixelPoint::new(col_positions[col], row_positions[row]),
+                PixelSize::new(width, height),
+            ),
+            ctx,
+            stylesheets,
+            abspos_containing,
+            index,
+            false,
+            None,
         );
-
         boxes.push(layout_box);
     }
 
     boxes
 }
 
-/// Parse a grid template string like "1fr 2fr 100px" or "auto 1fr".
-fn parse_grid_template(template: &str) -> Vec<GridTrack> {
-    if template == "none" || template.is_empty() {
-        return Vec::new();
-    }
-
-    template
-        .split_whitespace()
-        .map(|part| {
-            if let Some(fr) = part.strip_suffix("fr") {
-                GridTrack::Fr(fr.parse().unwrap_or(1.0))
-            } else if part == "auto" {
-                GridTrack::Auto
-            } else if let Some(px) = part.strip_suffix("px") {
-                GridTrack::Px(px.parse().unwrap_or(0.0))
-            } else if let Some(pct) = part.strip_suffix('%') {
-                GridTrack::Percent(pct.parse().unwrap_or(0.0))
-            } else if let Ok(n) = part.parse::<f32>() {
-                GridTrack::Px(n)
-            } else {
-                GridTrack::Auto
-            }
-        })
-        .collect()
+/// Where a grid item sits (0-based track indices and spans).
+#[derive(Debug, Clone, Copy, Default)]
+struct GridPlacement {
+    row: Option<usize>,
+    row_span: usize,
+    col: Option<usize>,
+    col_span: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+fn grid_fits(used: &[Vec<bool>], row: usize, col: usize, rs: usize, cs: usize) -> bool {
+    for r in row..row + rs.max(1) {
+        for c in col..col + cs.max(1) {
+            if used
+                .get(r)
+                .and_then(|cells| cells.get(c))
+                .copied()
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn grid_mark(used: &mut Vec<Vec<bool>>, row: usize, col: usize, rs: usize, cs: usize, cols: usize) {
+    let width = cols.max(col + cs.max(1));
+    while used.len() < row + rs.max(1) {
+        used.push(vec![false; width]);
+    }
+    for cells in used.iter_mut() {
+        if cells.len() < width {
+            cells.resize(width, false);
+        }
+    }
+    for r in row..row + rs.max(1) {
+        if let Some(cells) = used.get_mut(r) {
+            for c in col..col + cs.max(1) {
+                if c < cells.len() {
+                    cells[c] = true;
+                }
+            }
+        }
+    }
+}
+
+fn span_size(sizes: &[f32], start: usize, span: usize, gap: f32) -> f32 {
+    let span = span.max(1);
+    let mut total = 0.0;
+    for i in 0..span {
+        if let Some(size) = sizes.get(start + i) {
+            total += *size;
+        }
+    }
+    if span > 1 {
+        total += gap * (span - 1) as f32;
+    }
+    total
+}
+
+/// Split on a delimiter at parenthesis depth zero.
+fn split_grid_commas(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                out.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        out.push(current.trim().to_string());
+    }
+    out
+}
+
+/// Split a track list on whitespace, keeping `minmax(a, b)` / `repeat(…)` whole.
+fn split_grid_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Minimum contribution of a track, used to size `repeat(auto-fill, …)`.
+fn track_min_size(track: &GridTrack, available: f32) -> f32 {
+    match track {
+        GridTrack::Px(px) => *px,
+        GridTrack::Percent(p) => available * p / 100.0,
+        GridTrack::MinMax(min, _) => track_min_size(min, available),
+        _ => 0.0,
+    }
+}
+
+/// Parse one track value (`1fr`, `minmax(100px, 1fr)`, `auto`, …).
+fn track_from_str(spec: &str, ctx: &LayoutContext, font_px: f32, base: f32) -> GridTrack {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return GridTrack::Auto;
+    }
+    let lower = spec.to_lowercase();
+    if let Some(inner) = lower.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
+        let parts = split_grid_commas(inner);
+        if parts.len() == 2 {
+            return GridTrack::MinMax(
+                Box::new(track_from_str(&parts[0], ctx, font_px, base)),
+                Box::new(track_from_str(&parts[1], ctx, font_px, base)),
+            );
+        }
+    }
+    if let Some(inner) = lower
+        .strip_prefix("fit-content(")
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        return track_from_str(inner, ctx, font_px, base);
+    }
+    if let Some(fr) = lower.strip_suffix("fr") {
+        return GridTrack::Fr(fr.trim().parse().unwrap_or(1.0));
+    }
+    match lower.as_str() {
+        "auto" => return GridTrack::Auto,
+        "min-content" => return GridTrack::MinContent,
+        "max-content" => return GridTrack::MaxContent,
+        "none" => return GridTrack::Auto,
+        _ => {}
+    }
+    if let Some(pct) = lower.strip_suffix('%') {
+        return GridTrack::Percent(pct.trim().parse().unwrap_or(0.0));
+    }
+    if let Ok(n) = lower.parse::<f32>() {
+        return GridTrack::Px(n);
+    }
+    match Length::parse(&lower) {
+        Some(Length::Percent(p)) => GridTrack::Percent(p),
+        Some(len) => {
+            let px = len.to_px(font_px, ctx.root_font_size, ctx.viewport_width, ctx.viewport_height, base);
+            GridTrack::Px(px)
+        }
+        None => GridTrack::Auto,
+    }
+}
+
+/// Parse a `grid-template-columns` / `grid-template-rows` value, expanding
+/// `repeat(<n>|auto-fill|auto-fit, …)` and dropping `[line names]`.
+
+
+/// Named `grid-template-areas` → (row start, column start, row span, column span).
+fn parse_grid_areas(spec: &str) -> std::collections::HashMap<String, (usize, usize, usize, usize)> {
+    let mut map: std::collections::HashMap<String, (usize, usize, usize, usize)> =
+        std::collections::HashMap::new();
+    if spec.trim().is_empty() || spec.trim().eq_ignore_ascii_case("none") {
+        return map;
+    }
+    let mut quoted: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in spec.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quoted.push(std::mem::take(&mut current));
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    current.clear();
+                }
+            }
+        }
+    }
+    for (row, line) in quoted.iter().enumerate() {
+        for (col, name) in line.split_whitespace().enumerate() {
+            if name == "." {
+                continue;
+            }
+            let name = name.to_lowercase();
+            match map.get_mut(&name) {
+                None => {
+                    map.insert(name, (row, col, 1, 1));
+                }
+                Some(entry) => {
+                    if entry.0 == row && entry.1 + entry.3 == col {
+                        entry.3 += 1;
+                    } else if entry.1 == col && entry.0 + entry.2 == row {
+                        entry.2 += 1;
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// One axis of `grid-row`/`grid-column`: (start track, span).
+fn parse_grid_axis(
+    start: &str,
+    end: Option<&str>,
+    areas: &std::collections::HashMap<String, (usize, usize, usize, usize)>,
+    row_axis: bool,
+) -> (Option<usize>, usize) {
+    let start = start.trim().to_lowercase();
+    let end = end.map(|e| e.trim().to_lowercase());
+
+    let mut span_from_end = 1usize;
+    if let Some(end) = end.as_ref() {
+        if let Some(rest) = end.strip_prefix("span") {
+            span_from_end = rest.trim().parse::<usize>().unwrap_or(1).max(1);
+        }
+    }
+
+    if start.is_empty() || start == "auto" {
+        return (None, span_from_end);
+    }
+    if let Some(rest) = start.strip_prefix("span") {
+        let span = rest.trim().parse::<usize>().unwrap_or(1).max(1);
+        return (None, span);
+    }
+    if let Ok(line) = start.parse::<i32>() {
+        if line > 0 {
+            let index = (line - 1) as usize;
+            let span = match end.as_ref().and_then(|e| e.parse::<i32>().ok()) {
+                Some(end_line) => {
+                    let span = end_line - line;
+                    span.max(1) as usize
+                }
+                None => span_from_end,
+            };
+            return (Some(index), span);
+        }
+        return (None, span_from_end); // negative lines: treated as auto
+    }
+    // Named area.
+    if let Some(area) = areas.get(&start) {
+        let (row_start, col_start, row_span, col_span) = *area;
+        return if row_axis {
+            (Some(row_start), row_span.max(1))
+        } else {
+            (Some(col_start), col_span.max(1))
+        };
+    }
+    (None, span_from_end)
+}
+
+/// Resolve an item's `grid-area` / `grid-row` / `grid-column` declarations.
+fn parse_item_placement(
+    style: &ComputedStyle,
+    areas: &std::collections::HashMap<String, (usize, usize, usize, usize)>,
+) -> GridPlacement {
+    let mut placement = GridPlacement {
+        row: None,
+        row_span: 1,
+        col: None,
+        col_span: 1,
+    };
+
+    let area = style.grid_area.trim().to_string();
+    if !area.is_empty() && !area.eq_ignore_ascii_case("auto") {
+        if !area.contains('/') {
+            if let Some((row_start, col_start, row_span, col_span)) = areas.get(&area.to_lowercase())
+            {
+                placement.row = Some(*row_start);
+                placement.row_span = (*row_span).max(1);
+                placement.col = Some(*col_start);
+                placement.col_span = (*col_span).max(1);
+                return placement;
+            }
+        } else {
+            let parts = split_grid_commas(&area.replace('/', ","));
+            let part = |i: usize| parts.get(i).map(|s| s.clone()).unwrap_or_default();
+            let (row, row_span) = parse_grid_axis(&part(0), Some(&part(2)), areas, true);
+            let (col, col_span) = parse_grid_axis(&part(1), Some(&part(3)), areas, false);
+            placement.row = row;
+            placement.row_span = row_span.max(1);
+            placement.col = col;
+            placement.col_span = col_span.max(1);
+            return placement;
+        }
+    }
+
+    let row_spec = style.grid_row.trim().to_string();
+    if !row_spec.is_empty() && !row_spec.eq_ignore_ascii_case("auto") {
+        let parts = split_grid_commas(&row_spec.replace('/', ","));
+        let (row, span) = parse_grid_axis(
+            parts.first().map(|s| s.as_str()).unwrap_or(""),
+            parts.get(1).map(|s| s.as_str()),
+            areas,
+            true,
+        );
+        placement.row = row;
+        placement.row_span = span.max(1);
+    }
+    let col_spec = style.grid_column.trim().to_string();
+    if !col_spec.is_empty() && !col_spec.eq_ignore_ascii_case("auto") {
+        let parts = split_grid_commas(&col_spec.replace('/', ","));
+        let (col, span) = parse_grid_axis(
+            parts.first().map(|s| s.as_str()).unwrap_or(""),
+            parts.get(1).map(|s| s.as_str()),
+            areas,
+            false,
+        );
+        placement.col = col;
+        placement.col_span = span.max(1);
+    }
+    placement
+}
+
+
+/// One grid track as parsed from `grid-template-columns` / `-rows`.
+#[derive(Debug, Clone, PartialEq)]
 enum GridTrack {
     Fr(f32),
     Px(f32),
     Percent(f32),
     Auto,
+    MinContent,
+    MaxContent,
+    MinMax(Box<GridTrack>, Box<GridTrack>),
+}
+
+/// Parse a `grid-template-columns` / `grid-template-rows` value, expanding
+/// `repeat(<n>|auto-fill|auto-fit, …)` and dropping `[line names]`.
+fn parse_grid_template(
+    template: &str,
+    ctx: &LayoutContext,
+    font_px: f32,
+    available: f32,
+    gap: f32,
+) -> Vec<GridTrack> {
+    let template = template.trim();
+    if template.is_empty() || template.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let mut tracks: Vec<GridTrack> = Vec::new();
+    for token in split_grid_tokens(template) {
+        let lower = token.to_lowercase();
+        if lower.starts_with('[') || lower.ends_with(']') {
+            continue; // line names
+        }
+        if let Some(inner) = lower.strip_prefix("repeat(").and_then(|v| v.strip_suffix(')')) {
+            let args = split_grid_commas(inner);
+            if args.len() >= 2 {
+                let count_spec = args[0].trim().to_lowercase();
+                let mut inner_tracks: Vec<GridTrack> = Vec::new();
+                for part in &args[1..] {
+                    for piece in split_grid_tokens(part) {
+                        if piece.starts_with('[') || piece.ends_with(']') {
+                            continue;
+                        }
+                        inner_tracks.push(track_from_str(&piece, ctx, font_px, available));
+                    }
+                }
+                if inner_tracks.is_empty() {
+                    continue;
+                }
+                let count = if let Ok(n) = count_spec.parse::<usize>() {
+                    n
+                } else if count_spec == "auto-fill" || count_spec == "auto-fit" {
+                    let mut inner = 0.0f32;
+                    for track in &inner_tracks {
+                        inner += track_min_size(track, available);
+                    }
+                    inner += gap * (inner_tracks.len().saturating_sub(1)) as f32;
+                    if inner <= 0.0 {
+                        // `repeat(auto-fill, 1fr)`: guess by a 200px minimum.
+                        4
+                    } else {
+                        (((available + gap) / (inner + gap)).floor() as usize).max(1)
+                    }
+                } else {
+                    1
+                };
+                for _ in 0..count {
+                    tracks.extend(inner_tracks.iter().cloned());
+                }
+                continue;
+            }
+        }
+        tracks.push(track_from_str(&token, ctx, font_px, available));
+    }
+    if tracks.is_empty() {
+        tracks.push(GridTrack::Auto);
+    }
+    tracks
 }
 
 /// Resolve track sizes given available space.
 fn resolve_track_sizes(tracks: &[GridTrack], available: f32, min_tracks: usize) -> Vec<f32> {
-    if tracks.is_empty() {
-        // Implicit columns: split the available space evenly.
-        return vec![available / min_tracks.max(1) as f32; min_tracks.max(1)];
-    }
-
-    let mut sizes = vec![0.0f32; tracks.len()];
+    let count = tracks.len().max(min_tracks).max(1);
+    let mut sizes = vec![0.0f32; count];
     let mut total_fr: f32 = 0.0;
-    let mut total_fixed: f32 = 0.0;
-    let mut auto_count = 0;
+    let mut fixed: f32 = 0.0;
+    let mut auto_count = 0usize;
+    let mut min_floors = vec![0.0f32; count];
 
-    for (i, track) in tracks.iter().enumerate() {
-        match track {
-            GridTrack::Fr(f) => total_fr += f,
-            GridTrack::Px(px) => {
+    for i in 0..count {
+        match tracks.get(i) {
+            Some(GridTrack::Fr(f)) => total_fr += f.max(0.001),
+            Some(GridTrack::Px(px)) => {
                 sizes[i] = *px;
-                total_fixed += px;
+                fixed += px;
             }
-            GridTrack::Percent(p) => {
+            Some(GridTrack::Percent(p)) => {
                 sizes[i] = available * p / 100.0;
-                total_fixed += sizes[i];
+                fixed += sizes[i];
             }
-            GridTrack::Auto => auto_count += 1,
+            Some(GridTrack::MinMax(min, max)) => {
+                let floor = track_min_size(min, available);
+                min_floors[i] = floor;
+                match max.as_ref() {
+                    GridTrack::Fr(f) => {
+                        total_fr += f.max(0.001);
+                        sizes[i] = floor;
+                        fixed += floor;
+                    }
+                    GridTrack::Px(px) => {
+                        sizes[i] = floor.max(*px);
+                        fixed += sizes[i];
+                    }
+                    GridTrack::Percent(p) => {
+                        sizes[i] = floor.max(available * p / 100.0);
+                        fixed += sizes[i];
+                    }
+                    _ => {
+                        auto_count += 1;
+                        sizes[i] = floor;
+                        fixed += floor;
+                    }
+                }
+            }
+            _ => auto_count += 1,
         }
     }
 
-    let remaining = (available - total_fixed).max(0.0);
+    let remaining = (available - fixed).max(0.0);
 
+    // fr tracks share what is left, but never shrink below their minimum.
     if total_fr > 0.0 {
-        for (i, track) in tracks.iter().enumerate() {
-            if let GridTrack::Fr(f) = track {
-                sizes[i] = remaining * f / total_fr;
+        for i in 0..count {
+            let weight = match tracks.get(i) {
+                Some(GridTrack::Fr(f)) => Some(f.max(0.001)),
+                Some(GridTrack::MinMax(_, max)) => match max.as_ref() {
+                    GridTrack::Fr(f) => Some(f.max(0.001)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(weight) = weight {
+                sizes[i] = (remaining * weight / total_fr).max(min_floors[i]);
             }
         }
-    }
-
-    if auto_count > 0 {
-        let auto_size = if total_fr > 0.0 {
-            0.0 // Auto tracks get 0 if fr tracks exist
-        } else {
-            remaining / auto_count as f32
-        };
-        for (i, track) in tracks.iter().enumerate() {
-            if matches!(track, GridTrack::Auto) {
-                sizes[i] = auto_size;
+    } else if auto_count > 0 {
+        let share = remaining / auto_count as f32;
+        for i in 0..count {
+            if sizes[i] == 0.0 {
+                sizes[i] = share.max(min_floors[i]);
             }
         }
-    }
-
-    // If no fr and no auto, distribute remaining equally
-    if total_fr == 0.0 && auto_count == 0 {
-        let extra = remaining / tracks.len() as f32;
+    } else if (fixed - available).abs() > 0.01 {
+        // Only fixed tracks: stretch the leftover evenly.
+        let extra = (available - fixed) / count as f32;
         for size in &mut sizes {
-            *size += extra;
+            *size = (*size + extra).max(0.0);
         }
     }
 
@@ -1432,12 +2067,19 @@ fn resolve_track_sizes(tracks: &[GridTrack], available: f32, min_tracks: usize) 
 }
 
 /// Resolve a single track against the available space.
-fn resolve_single_track(track: GridTrack, available: f32) -> f32 {
+fn resolve_single_track(track: &GridTrack, available: f32) -> f32 {
     match track {
         GridTrack::Fr(_) => available,
-        GridTrack::Px(px) => px,
+        GridTrack::Px(px) => *px,
         GridTrack::Percent(p) => available * p / 100.0,
-        GridTrack::Auto => available,
+        GridTrack::MinMax(min, max) => {
+            let min_size = resolve_single_track(min, available);
+            match max.as_ref() {
+                GridTrack::Fr(_) | GridTrack::Auto => min_size,
+                other => resolve_single_track(other, available).max(min_size),
+            }
+        }
+        _ => available,
     }
 }
 

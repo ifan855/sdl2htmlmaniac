@@ -11,6 +11,18 @@ pub struct StyleSheet {
     pub rules: Vec<StyleRule>,
     /// @keyframes definitions, keyed by animation name.
     pub keyframes: HashMap<String, Vec<Keyframe>>,
+    /// `@font-face` declarations.
+    pub font_faces: Vec<FontFaceRule>,
+}
+
+/// One `@font-face` block.
+#[derive(Debug, Clone, Default)]
+pub struct FontFaceRule {
+    pub family: String,
+    /// Raw `src` value, e.g. `url(fonts/Inter.woff2) format("woff2")`.
+    pub src: String,
+    pub weight: String,
+    pub style: String,
 }
 
 /// A single CSS rule: selectors + declarations.
@@ -18,6 +30,196 @@ pub struct StyleSheet {
 pub struct StyleRule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
+    /// Media query condition from an enclosing `@media` block, if any.
+    pub media: Option<String>,
+    /// Pseudo-element this rule targets (`before`, `after`, `marker`, …).
+    /// Rules with a pseudo-element never style the element itself.
+    pub pseudo: Option<String>,
+}
+
+/// The environment that media queries are evaluated against.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaEnv {
+    pub width: f32,
+    pub height: f32,
+    pub prefers_dark: bool,
+    pub reduced_motion: bool,
+}
+
+impl Default for MediaEnv {
+    fn default() -> Self {
+        Self {
+            width: 1024.0,
+            height: 768.0,
+            prefers_dark: false,
+            reduced_motion: false,
+        }
+    }
+}
+
+impl MediaEnv {
+    pub fn new(width: f32, height: f32) -> Self {
+        Self {
+            width,
+            height,
+            ..Self::default()
+        }
+    }
+}
+
+/// Resolve a media-query length (`700px`, `40em`, `50vw`) to pixels.
+fn media_length_px(value: &str) -> f32 {
+    let v = value.trim();
+    let nums: String = v
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    let n: f32 = nums.parse().unwrap_or(0.0);
+    let unit = v[nums.len()..].trim();
+    match unit {
+        "em" | "rem" | "" => n * 16.0,
+        "px" => n,
+        _ => n,
+    }
+}
+
+/// Evaluate one media feature such as `min-width: 700px` or `(hover)`.
+fn media_feature_matches(feature: &str, env: &MediaEnv) -> bool {
+    let f = feature.trim().to_lowercase();
+    // Range syntax: `width >= 700px`.
+    if let Some((lhs, rhs)) = f.split_once(">=") {
+        let val = media_length_px(rhs);
+        return match lhs.trim() {
+            "width" => env.width >= val,
+            "height" => env.height >= val,
+            _ => false,
+        };
+    }
+    if let Some((lhs, rhs)) = f.split_once("<=") {
+        let val = media_length_px(rhs);
+        return match lhs.trim() {
+            "width" => env.width <= val,
+            "height" => env.height <= val,
+            _ => false,
+        };
+    }
+    let (name, value) = match f.split_once(':') {
+        Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
+        None => (f.clone(), String::new()),
+    };
+    match name.as_str() {
+        "min-width" => env.width >= media_length_px(&value),
+        "max-width" => env.width <= media_length_px(&value),
+        "width" => (env.width - media_length_px(&value)).abs() < 0.5,
+        "min-height" => env.height >= media_length_px(&value),
+        "max-height" => env.height <= media_length_px(&value),
+        "height" => (env.height - media_length_px(&value)).abs() < 0.5,
+        "orientation" => {
+            if value == "portrait" {
+                env.height >= env.width
+            } else {
+                env.width > env.height
+            }
+        }
+        "prefers-color-scheme" => (value == "dark") == env.prefers_dark,
+        "prefers-reduced-motion" => (value == "reduce") == env.reduced_motion,
+        "prefers-contrast" => value == "no-preference" || value.is_empty(),
+        "hover" | "any-hover" => value != "none",
+        "pointer" | "any-pointer" => value != "none",
+        "display-mode" => value == "browser",
+        "color" => true,
+        "min-resolution" | "max-resolution" | "resolution" => true,
+        "min-aspect-ratio" | "max-aspect-ratio" | "aspect-ratio" => {
+            let ratio = |s: &str| -> Option<f32> {
+                let (a, b) = s.split_once('/')?;
+                let a: f32 = a.trim().parse().ok()?;
+                let b: f32 = b.trim().parse().ok()?;
+                if b == 0.0 {
+                    None
+                } else {
+                    Some(a / b)
+                }
+            };
+            let Some(want) = ratio(&value) else {
+                return false;
+            };
+            let have = if env.height > 0.0 {
+                env.width / env.height
+            } else {
+                1.0
+            };
+            match name.as_str() {
+                "min-aspect-ratio" => have >= want,
+                "max-aspect-ratio" => have <= want,
+                _ => (have - want).abs() < 0.01,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Does a single media query (no comma) match the environment?
+fn single_media_query_matches(query: &str, env: &MediaEnv) -> bool {
+    let mut s = query.trim().to_lowercase();
+    if s.is_empty() {
+        return true;
+    }
+    let mut negated = false;
+    if let Some(rest) = s.strip_prefix("not ") {
+        negated = true;
+        s = rest.trim().to_string();
+    } else if let Some(rest) = s.strip_prefix("only ") {
+        s = rest.trim().to_string();
+    }
+
+    let mut matched = true;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut plain = String::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '(' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != ')' {
+                j += 1;
+            }
+            let feature: String = chars[start..j.min(chars.len())].iter().collect();
+            if !media_feature_matches(&feature, env) {
+                matched = false;
+            }
+            i = j + 1;
+            continue;
+        }
+        plain.push(c);
+        i += 1;
+    }
+    for token in plain.split_whitespace() {
+        match token {
+            "and" | "or" | "" => {}
+            "screen" | "all" => {}
+            // Anything else is a media type we do not render (print, speech…)
+            _ => matched = false,
+        }
+    }
+    if negated {
+        !matched
+    } else {
+        matched
+    }
+}
+
+/// Evaluate a (possibly comma-separated) media query list.
+pub fn media_matches(query: &str, env: &MediaEnv) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    for part in split_top_level(query, ',') {
+        if single_media_query_matches(part.trim(), env) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A CSS selector.
@@ -84,7 +286,17 @@ pub enum SimpleSelector {
     FirstChild,
     LastChild,
     NthChild(Nth),
+    NthLastChild(Nth),
+    FirstOfType,
+    LastOfType,
+    NthOfType(Nth),
+    OnlyOfType,
+    Empty,
     Not(Box<SimpleSelector>),
+    /// :is(...) — matches when any selector group matches
+    Is(Vec<Vec<SimpleSelector>>),
+    /// :where(...) — same as :is(), but contributes zero specificity
+    Where(Vec<Vec<SimpleSelector>>),
     PseudoClass(String),
 }
 
@@ -181,122 +393,222 @@ impl DeclarationValue {
 
 /// Parse a CSS stylesheet from a string.
 pub fn parse_stylesheet(css: &str) -> StyleSheet {
-    let mut rules = Vec::new();
-    let mut keyframes: HashMap<String, Vec<Keyframe>> = HashMap::new();
-    let mut remaining = css;
+    let mut sheet = StyleSheet::default();
+    parse_rules_into(css, None, &mut sheet);
+    sheet
+}
 
-    while !remaining.trim().is_empty() {
+/// Split `prelude { body } rest` off the front of `s`.
+fn split_block(s: &str) -> Option<(String, String, &str)> {
+    let brace = s.find('{')?;
+    let prelude = s[..brace].trim().to_string();
+    let mut depth = 1i32;
+    let mut close = None;
+    for (i, c) in s[brace + 1..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(brace + 1 + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let body = s[brace + 1..close].to_string();
+    Some((prelude, body, &s[close + 1..]))
+}
+
+/// Recursively parse rules, tracking the enclosing `@media` condition.
+fn parse_rules_into(css: &str, media: Option<&str>, sheet: &mut StyleSheet) {
+    let mut remaining = css;
+    loop {
         remaining = remaining.trim_start();
         if remaining.is_empty() {
             break;
         }
-
-        // Skip comments
         if remaining.starts_with("/*") {
-            if let Some(end) = remaining.find("*/") {
-                remaining = &remaining[end + 2..];
-                continue;
-            } else {
-                break;
-            }
-        }
-
-        // Find the next rule: either @rule or selector { ... }
-        if remaining.starts_with('@') {
-            // @keyframes: parse the inner keyframe blocks.
-            let name_match = remaining
-                .strip_prefix("@keyframes")
-                .or_else(|| remaining.strip_prefix("@-webkit-keyframes"));
-            if let Some(after_name) = name_match {
-                if let Some(brace) = after_name.find('{') {
-                    let name = after_name[..brace].trim().to_string();
-                    // Find the matching closing brace for the block.
-                    let mut depth = 1;
-                    let mut close = brace + 1;
-                    for (i, c) in after_name[brace + 1..].char_indices() {
-                        match c {
-                            '{' => depth += 1,
-                            '}' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    close = brace + 1 + i;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if depth == 0 {
-                        let frames = parse_keyframes_block(&after_name[brace + 1..close]);
-                        keyframes.insert(name, frames);
-                        remaining = &after_name[close + 1..];
-                        continue;
-                    }
-                }
-                break;
-            }
-
-            // Other at-rules (@media, @font-face, …): skip the whole block.
-            if let Some(brace) = remaining.find('{') {
-                if let Some(close) = remaining[brace..].find('}') {
-                    let mut rest = remaining[brace + close + 1..].trim_start();
-                    // Skip the at-rule's own closing brace (e.g. @media) so it
-                    // is not glued onto the next selector.
-                    while let Some(stripped) = rest.strip_prefix('}') {
-                        rest = stripped.trim_start();
-                    }
-                    remaining = rest;
+            match remaining.find("*/") {
+                Some(end) => {
+                    remaining = &remaining[end + 2..];
                     continue;
                 }
+                None => break,
             }
-            break;
         }
-
-        // Find the opening brace
-        let Some(brace_pos) = remaining.find('{') else {
+        let Some((prelude, body, rest)) = split_block(remaining) else {
             break;
         };
-        let selector_text = remaining[..brace_pos].trim();
+        remaining = rest;
 
-        // Find the matching closing brace (handle nested braces)
-        let mut depth = 1;
-        let mut close_pos = brace_pos + 1;
-        for (i, c) in remaining[brace_pos + 1..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close_pos = brace_pos + 1 + i;
-                        break;
+        if prelude.starts_with('@') {
+            let lower = prelude.to_lowercase();
+            let keyword = lower
+                .split(|c: char| c.is_whitespace())
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let cond = prelude
+                .get(keyword.len()..)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            match keyword.as_str() {
+                "@keyframes" | "@-webkit-keyframes" => {
+                    if !cond.is_empty() {
+                        let frames = parse_keyframes_block(&body);
+                        sheet.keyframes.insert(cond, frames);
                     }
                 }
+                "@media" => {
+                    let combined = match media {
+                        Some(outer) if !cond.is_empty() => format!("{} and {}", outer, cond),
+                        Some(outer) => outer.to_string(),
+                        None => cond,
+                    };
+                    parse_rules_into(&body, Some(&combined), sheet);
+                }
+                // Support/layer/container blocks: everything we parse is
+                // "supported", so the inner rules apply unconditionally.
+                "@supports" | "@layer" | "@container" | "@scope" | "@document" => {
+                    parse_rules_into(&body, media, sheet);
+                }
+                "@font-face" => {
+                    if let Some(face) = parse_font_face(&body) {
+                        sheet.font_faces.push(face);
+                    }
+                }
+                // @import, @page, … are ignored.
                 _ => {}
             }
+            continue;
         }
 
-        if depth != 0 {
-            break; // Unbalanced braces
-        }
-
-        let declarations_text = strip_css_comments(&remaining[brace_pos + 1..close_pos]);
-        remaining = &remaining[close_pos + 1..];
-
-        // Parse selectors (comma-separated)
-        let selectors = parse_selector_list(selector_text);
-
-        // Parse declarations
+        let (selectors, pseudo) = parse_selector_list_with_pseudo(&prelude);
+        let declarations_text = strip_css_comments(&body);
         let declarations = parse_declarations(&declarations_text);
+        if selectors.is_empty() || declarations.is_empty() {
+            continue;
+        }
+        sheet.rules.push(StyleRule {
+            selectors,
+            declarations,
+            media: media.map(|m| m.to_string()),
+            pseudo,
+        });
+    }
+}
 
-        if !selectors.is_empty() && !declarations.is_empty() {
-            rules.push(StyleRule {
-                selectors,
-                declarations,
-            });
+/// Parse the declarations of an `@font-face` block.
+fn parse_font_face(body: &str) -> Option<FontFaceRule> {
+    let declarations = parse_declarations(&strip_css_comments(body));
+    let mut face = FontFaceRule::default();
+    for declaration in declarations {
+        let value = match &declaration.value {
+            DeclarationValue::String(s) => s.clone(),
+            DeclarationValue::Identify(s) => s.clone(),
+            DeclarationValue::Raw(s) => s.clone(),
+            other => format!("{:?}", other),
+        };
+        match declaration.property.as_str() {
+            "font-family" => {
+                face.family = value
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_string();
+            }
+            "src" => face.src = value,
+            "font-weight" => face.weight = value,
+            "font-style" => face.style = value,
+            _ => {}
+        }
+    }
+    if face.family.is_empty() || face.src.is_empty() {
+        return None;
+    }
+    Some(face)
+}
+
+/// Split a trailing pseudo-element off a selector.
+fn strip_pseudo_element(sel: &str) -> (String, Option<String>) {
+    let s = sel.trim();
+    if let Some(idx) = s.rfind("::") {
+        let name = s[idx + 2..].trim().to_lowercase();
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return (s[..idx].trim().to_string(), Some(name));
+        }
+    }
+    // Legacy single-colon pseudo-elements.
+    if let Some(idx) = s.rfind(':') {
+        let name = s[idx + 1..].trim().to_lowercase();
+        if matches!(
+            name.as_str(),
+            "before"
+                | "after"
+                | "first-line"
+                | "first-letter"
+                | "marker"
+                | "placeholder"
+                | "selection"
+                | "backdrop"
+        ) {
+            return (s[..idx].trim().to_string(), Some(name));
+        }
+    }
+    (s.to_string(), None)
+}
+
+/// Parse a selector list, separating any pseudo-element target.
+fn parse_selector_list_with_pseudo(text: &str) -> (Vec<Selector>, Option<String>) {
+    let mut selectors = Vec::new();
+    let mut pseudo: Option<String> = None;
+    for part in split_top_level(text, ',') {
+        let (base, p) = strip_pseudo_element(part.trim());
+        if let Some(p) = p {
+            if pseudo.is_none() {
+                pseudo = Some(p);
+            }
+        }
+        let base = if base.trim().is_empty() {
+            "*".to_string()
+        } else {
+            base
+        };
+        if let Some(sel) = parse_selector(&base) {
+            selectors.push(sel);
+        }
+    }
+    (selectors, pseudo)
+}
+
+impl StyleSheet {
+    /// Clone this sheet keeping only the rules whose media query matches.
+    pub fn filter_media(&self, env: &MediaEnv) -> StyleSheet {
+        let rules = self
+            .rules
+            .iter()
+            .filter(|rule| match &rule.media {
+                Some(query) => media_matches(query, env),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        StyleSheet {
+            rules,
+            keyframes: self.keyframes.clone(),
+            font_faces: self.font_faces.clone(),
         }
     }
 
-    StyleSheet { rules, keyframes }
+    /// True when the sheet contains a rule for `pseudo` (e.g. "before").
+    pub fn has_pseudo_rules(&self, pseudo: &str) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.pseudo.as_deref() == Some(pseudo))
+    }
 }
 
 /// Parse the body of an @keyframes block: `from { … } 50% { … } to { … }`.
@@ -625,17 +937,57 @@ fn parse_compound_selector(s: &str) -> Option<Vec<SimpleSelector>> {
                     let arg: String = chars[arg_start..i - 1].iter().collect();
                     match pseudo.as_str() {
                         "not" => {
-                            let inner = parse_compound_selector(arg.trim())?;
-                            if inner.len() == 1 {
-                                selectors.push(SimpleSelector::Not(Box::new(
-                                    inner.into_iter().next().unwrap(),
-                                )));
-                            } else {
+                            for part in split_top_level(&arg, ',') {
+                                let part = part.trim();
+                                if part.is_empty() {
+                                    continue;
+                                }
+                                let inner = parse_compound_selector(part)?;
+                                if inner.len() == 1 {
+                                    selectors.push(SimpleSelector::Not(Box::new(
+                                        inner.into_iter().next().unwrap(),
+                                    )));
+                                } else {
+                                    selectors.push(SimpleSelector::Not(Box::new(
+                                        SimpleSelector::Is(vec![inner]),
+                                    )));
+                                }
+                            }
+                        }
+                        "is" | "where" | "matches" | "any" => {
+                            let mut groups = Vec::new();
+                            for part in split_top_level(&arg, ',') {
+                                let part = part.trim();
+                                if part.is_empty() {
+                                    continue;
+                                }
+                                if let Some(group) = parse_compound_selector(part) {
+                                    groups.push(group);
+                                }
+                            }
+                            if groups.is_empty() {
                                 return None;
                             }
+                            if pseudo == "where" {
+                                selectors.push(SimpleSelector::Where(groups));
+                            } else {
+                                selectors.push(SimpleSelector::Is(groups));
+                            }
+                        }
+                        "has" => {
+                            // Relational selector: treated as a no-op match so a
+                            // rule using :has() degrades gracefully instead of
+                            // poisoning the whole rule.
+                            selectors.push(SimpleSelector::PseudoClass("has".to_string()));
                         }
                         "nth-child" => {
                             selectors.push(SimpleSelector::NthChild(parse_nth(&arg)?));
+                        }
+                        "nth-last-child" => {
+                            selectors.push(SimpleSelector::NthLastChild(parse_nth(&arg)?));
+                        }
+                        "nth-of-type" => {
+                            selectors.push(SimpleSelector::NthOfType(parse_nth(&arg)?));
                         }
                         _ => {
                             selectors.push(SimpleSelector::PseudoClass(format!(
@@ -648,6 +1000,18 @@ fn parse_compound_selector(s: &str) -> Option<Vec<SimpleSelector>> {
                     match pseudo.as_str() {
                         "first-child" => selectors.push(SimpleSelector::FirstChild),
                         "last-child" => selectors.push(SimpleSelector::LastChild),
+                        "only-child" => {
+                            selectors.push(SimpleSelector::FirstChild);
+                            selectors.push(SimpleSelector::LastChild);
+                        }
+                        "first-of-type" => selectors.push(SimpleSelector::FirstOfType),
+                        "last-of-type" => selectors.push(SimpleSelector::LastOfType),
+                        "only-of-type" => {
+                            selectors.push(SimpleSelector::FirstOfType);
+                            selectors.push(SimpleSelector::LastOfType);
+                        }
+                        "empty" => selectors.push(SimpleSelector::Empty),
+                        "root" => selectors.push(SimpleSelector::Type("html".to_string())),
                         _ => selectors.push(SimpleSelector::PseudoClass(pseudo)),
                     }
                 }
