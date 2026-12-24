@@ -768,7 +768,7 @@ impl TextCache {
     /// see the safety note below.
     pub fn insert(
         &mut self,
-        textures: &sdl2::render::TextureCreator<sdl2::render::WindowContext>,
+        textures: &sdl2::render::TextureCreator<sdl2::video::WindowContext>,
         key: TextKey,
         surface: &sdl2::surface::Surface<'_>,
     ) {

@@ -1463,12 +1463,11 @@ fn draw_text_run(
             }
         }
         if let Some(texture) = text_cache.get(&key) {
-            if let Ok(query) = texture.query() {
-                texture.set_blend_mode(BlendMode::Blend);
-                let _ = texture.set_alpha_mod(alpha_mod);
-                let dest = SdlRect::new(x as i32, line_y as i32, query.width, query.height);
-                let _ = canvas.copy(texture, None, dest);
-            }
+            let query = texture.query();
+            texture.set_blend_mode(BlendMode::Blend);
+            let _ = texture.set_alpha_mod(alpha_mod);
+            let dest = SdlRect::new(x as i32, line_y as i32, query.width, query.height);
+            let _ = canvas.copy(texture, None, dest);
         }
         let w = font::measure_line(line, &opts);
         draw_text_decoration(
