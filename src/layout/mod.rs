@@ -206,12 +206,22 @@ fn collapse_margins(a: f32, b: f32) -> f32 {
 }
 
 /// Effective line height for a style, in pixels.
+///
+/// `line-height: normal` (stored as `0`) uses the face's own ascent, descent and
+/// line gap instead of a hardcoded 1.2 multiple. System fonts vary a lot here
+/// (DejaVu Sans is ~1.16em, Noto Sans ~1.36em); assuming 1.2em made lines from
+/// a tall font overlap, which reads as text crammed together.
 fn line_height_px(style: &ComputedStyle, font_px: f32) -> f32 {
     match style.line_height {
         Length::Px(v) if v > 0.0 => v,
         Length::Em(v) if v > 0.0 => v * font_px,
         Length::Percent(v) if v > 0.0 => v * font_px / 100.0,
-        _ => font_px * 1.2,
+        _ => font_sys::normal_line_height(
+            &style.font_family,
+            style.font_weight,
+            &style.font_style,
+            font_px,
+        ),
     }
 }
 

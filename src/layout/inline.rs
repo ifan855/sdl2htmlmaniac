@@ -78,11 +78,32 @@ impl<'a> Flow<'a> {
         }
         y
     }
+
+    /// A block sibling leaves its bottom margin pending so that it can collapse
+    /// with the next block's top margin. Inline content cannot collapse margins,
+    /// so the pending space has to be consumed before the first piece of the
+    /// following line — otherwise text butts straight against the box above it.
+    fn settle_pending_margin(&mut self) {
+        if self.prev_collapsed && self.prev_margin_bottom != 0.0 {
+            self.y += self.prev_margin_bottom;
+        }
+        self.prev_collapsed = false;
+        self.prev_margin_bottom = 0.0;
+    }
 }
 
 enum Piece {
     Text(String),
     Box(LayoutBox),
+}
+
+/// How much room one line piece takes, split into the outer (margin box) width
+/// used for alignment and the margins paid when the piece is placed.
+struct LineMetric {
+    outer_width: f32,
+    margin_left: f32,
+    margin_right: f32,
+    margin_top: f32,
 }
 
 /// Lay out a block container's children (including text nodes) with inline
@@ -232,6 +253,7 @@ fn place_pseudo(element: &Handle, pseudo: &str, flow: &mut Flow) {
         return;
     }
     flush_line(flow);
+    flow.settle_pending_margin();
     super::move_box_to(&mut b, flow.content_rect.origin.x, flow.y);
     flow.y = b.rect.max_y();
     flow.boxes.push(b);
@@ -298,18 +320,60 @@ fn flush_line(flow: &mut Flow) {
     }
 
     let pieces: Vec<Piece> = flow.line.drain(..).collect();
-    let widths: Vec<f32> = pieces
+    let line_box_width = flow.content_rect.width();
+    // Every piece occupies its full margin box in the line: the outer width
+    // drives alignment, and the margins themselves are paid when the piece is
+    // placed. Text has no margins; inline-level boxes keep theirs (this is what
+    // spaces `display: inline-block` cards apart instead of butting them
+    // together).
+    let metrics: Vec<LineMetric> = pieces
         .iter()
         .map(|piece| match piece {
-            Piece::Text(text) => font_sys::measure_line(text, &opts),
-            Piece::Box(b) => b.rect.width(),
+            Piece::Text(text) => LineMetric {
+                outer_width: font_sys::measure_line(text, &opts),
+                margin_left: 0.0,
+                margin_right: 0.0,
+                margin_top: 0.0,
+            },
+            Piece::Box(b) => {
+                let box_font = b.font_px(flow.ctx);
+                let margin_left =
+                    resolve(b.style.margin.left.clone(), box_font, flow.ctx, line_box_width);
+                let margin_right =
+                    resolve(b.style.margin.right.clone(), box_font, flow.ctx, line_box_width);
+                // `display: inline` boxes ignore vertical margins, inline-blocks
+                // and inline-flex elements honour them.
+                let margin_top = if b.style.display == Display::Inline {
+                    0.0
+                } else {
+                    resolve(b.style.margin.top.clone(), box_font, flow.ctx, line_box_width)
+                };
+                LineMetric {
+                    outer_width: b.rect.width() + margin_left + margin_right,
+                    margin_left,
+                    margin_right,
+                    margin_top,
+                }
+            }
         })
         .collect();
-    let total: f32 = widths.iter().sum::<f32>()
+    let total: f32 = metrics.iter().map(|m| m.outer_width).sum::<f32>()
         + gap * pieces.len().saturating_sub(1) as f32;
 
+    // Half-leading that centres the text's ink inside the line box; pure inline
+    // boxes are offset by it so their baselines agree with the surrounding text.
+    // The ink height comes from the face's own metrics, exactly as the renderer
+    // computes it, so mixed font sizes stay on one baseline.
+    let parent_ink = font_sys::normal_line_height(
+        &flow.parent_style.font_family,
+        flow.parent_style.font_weight,
+        &flow.parent_style.font_style,
+        font_px,
+    );
+    let line_half = ((flow.line_height - parent_ink) / 2.0).max(0.0);
     let mut x = if rtl { start_x + total } else { start_x };
-    for (piece, width) in pieces.into_iter().zip(widths) {
+    for (piece, metric) in pieces.into_iter().zip(metrics) {
+        let width = metric.outer_width;
         if rtl {
             x -= width;
         }
@@ -331,12 +395,11 @@ fn flush_line(flow: &mut Flow) {
             Piece::Box(mut b) => {
                 // The box (and everything inside it) was built at the line's
                 // left edge; move the whole subtree to where it actually sits.
-                // Pure inline boxes align their text baseline with the line's
-                // baseline, so differently sized inline text (links, `small`,
-                // `code`, …) sits on the same baseline as its neighbours.
-                let line_half = ((flow.line_height - font_px * 1.2) / 2.0).max(0.0);
-                let mut y = flow.y + line_half;
-                if b.style.display == Display::Inline {
+                let y = if b.style.display == Display::Inline {
+                    // Pure inline boxes align their text baseline with the
+                    // line's baseline, so differently sized inline text (links,
+                    // `small`, `code`, …) sits on the same baseline as its
+                    // neighbours.
                     let box_font = b.font_px(flow.ctx);
                     let box_w = b.rect.width();
                     let pad_t = resolve(
@@ -345,9 +408,17 @@ fn flush_line(flow: &mut Flow) {
                     let bor_t = resolve(
                         b.style.border_width.top.clone(), box_font, flow.ctx, box_w,
                     );
-                    y = flow.y + line_half + 1.1 * (font_px - box_font) - pad_t - bor_t;
-                }
-                super::move_box_to(&mut b, x, y);
+                    flow.y + line_half + 1.1 * (font_px - box_font) - pad_t - bor_t
+                } else {
+                    // Inline-block / inline-flex: pay the top margin, then
+                    // centre the box in whatever slack the line box has left, so
+                    // a tall card can never spill into the line below it.
+                    let slack =
+                        (flow.line_height - metric.margin_top - b.rect.height()).max(0.0);
+                    flow.y + metric.margin_top + slack / 2.0
+                };
+                let inner_x = if rtl { x + metric.margin_right } else { x + metric.margin_left };
+                super::move_box_to(&mut b, inner_x, y);
                 flow.boxes.push(b);
             }
         }
@@ -356,6 +427,29 @@ fn flush_line(flow: &mut Flow) {
     flow.line_width = 0.0;
     flow.line_height = super::line_height_px(flow.parent_style, font_px);
     flow.y += flow.line_height;
+}
+
+/// `margin-left/right: auto` absorbs the leftover space on that side — the way
+/// almost every page centres a content column with `margin: 0 auto`.
+fn apply_auto_margins(b: &mut LayoutBox, flow: &Flow<'_>, margin_l: f32, margin_r: f32) {
+    let auto_l = matches!(b.style.margin.left, crate::css::Length::Auto);
+    let auto_r = matches!(b.style.margin.right, crate::css::Length::Auto);
+    if !auto_l && !auto_r {
+        return;
+    }
+    // Out-of-flow boxes resolve their auto margins to zero.
+    if !b.style.float.trim().eq_ignore_ascii_case("none") {
+        return;
+    }
+    let free = (flow.content_rect.width() - margin_l - margin_r - b.rect.width()).max(0.0);
+    let dx = match (auto_l, auto_r) {
+        (true, true) => free / 2.0,
+        (true, false) => free,
+        _ => 0.0,
+    };
+    if dx > 0.0 {
+        super::translate_box(b, dx, 0.0);
+    }
 }
 
 fn process_children(nodes: &[Handle], flow: &mut Flow) {
@@ -368,7 +462,13 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
             NodeData::Text { contents } => {
                 let text = contents.borrow();
                 for token in split_inline_words(&text, pre) {
-                    if token.chars().all(char::is_whitespace) {
+                    let blank = token.chars().all(char::is_whitespace);
+                    if !blank && flow.line.is_empty() {
+                        // Text cannot collapse the bottom margin a preceding
+                        // block left pending, so pay it before the line starts.
+                        flow.settle_pending_margin();
+                    }
+                    if blank {
                         if flow.line.is_empty() {
                             continue; // collapse leading whitespace on a line
                         }
@@ -464,6 +564,7 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
 
                 if style.position == crate::css::Position::Absolute {
                     flush_line(flow);
+                    flow.settle_pending_margin();
                     let rect = PixelRect::new(
                         PixelPoint::new(flow.content_rect.origin.x + margin_l, flow.y + margin_t),
                         PixelSize::new(0.0, 0.0),
@@ -481,6 +582,7 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                 let float_side = style.float.trim().to_lowercase();
                 if float_side == "left" || float_side == "right" {
                     flush_line(flow);
+                    flow.settle_pending_margin();
                     let (left_inset, right_inset) = flow.float_insets_at(flow.y);
                     let available = (flow.content_rect.width()
                         - left_inset
@@ -566,15 +668,21 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                         ),
                         PixelSize::new(width, 0.0),
                     );
-                    let b = super::layout_element_box(
+                    let mut b = super::layout_element_box(
                         node, style, vars, rect, flow.ctx, flow.stylesheets,
                         flow.abspos_containing, index, true, None,
                     );
+                    apply_auto_margins(&mut b, flow, margin_l, margin_r);
                     flow.y = b.rect.max_y();
                     flow.boxes.push(b);
                     flow.prev_margin_bottom = margin_b;
                     flow.prev_collapsed = true;
                     continue;
+                }
+
+                if flow.line.is_empty() {
+                    // An inline sibling also cannot collapse a pending margin.
+                    flow.settle_pending_margin();
                 }
 
                 // Inline-level child: build its box with shrink-to-fit width.
