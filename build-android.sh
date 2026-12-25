@@ -19,15 +19,12 @@ command -v gradle &> /dev/null || {
 
 # Build Rust for Android (ARM64, ARMv7, x86, x86_64)
 echo "Building Rust native library for Android..."
+export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 -p 21 build --release
 
-# Copy native libs to Android project
- echo "Copying native libraries..."
-mkdir -p android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86,x86_64}
-cp target/aarch64-linux-android/release/libsdl2htmlmaniac.so android/app/src/main/jniLibs/arm64-v8a/
-cp target/armv7-linux-androideabi/release/libsdl2htmlmaniac.so android/app/src/main/jniLibs/armeabi-v7a/
-cp target/i686-linux-android/release/libsdl2htmlmaniac.so android/app/src/main/jniLibs/x86/
-cp target/x86_64-linux-android/release/libsdl2htmlmaniac.so android/app/src/main/jniLibs/x86_64/
+# Copy native libraries
+echo "Copying native libraries..."
+./android/copy-native-libs.sh
 
 # Build APK with Gradle
 echo "Building APK with Gradle..."

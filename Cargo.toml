@@ -19,8 +19,7 @@ markup5ever_rcdom = "0.3"
 cssparser = "0.31"
 selectors = "0.26"
 
-# SDL2 - bundled feature builds SDL2 from source (needed for Android)
-sdl2 = { version = "0.38", features = ["bundled"] }
+sdl2 = "0.38"
 
 # Fonts
 fontdue = "0.9"
@@ -52,6 +51,7 @@ euclid = "0.22"
 
 # Android JNI (only on Android target)
 [target.'cfg(target_os = "android")'.dependencies]
+sdl2 = { version = "0.38", features = ["bundled"] }
 jni = "0.21"
 
 [features]
