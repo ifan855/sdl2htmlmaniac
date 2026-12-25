@@ -2,7 +2,12 @@
 
 A work-in-progress HTML renderer written in Rust and drawn with SDL2. It parses HTML, computes a scoped CSS layout, and renders to a native window.
 
-Linux is the primary development target. macOS and Windows code paths are present but have not been runtime-tested.
+Linux is the primary development target. Android is supported with touch input. macOS and Windows code paths are present but have not been runtime-tested.
+
+## Platforms
+
+- **Linux** — primary target, full feature set
+- **Android** — touch input, system fonts, APK build (Android 5.0+)
 
 ## Features
 
@@ -84,6 +89,8 @@ Linux is the primary development target. macOS and Windows code paths are presen
 
 ## Build
 
+### Linux
+
 ```sh
 cargo build --bins
 ```
@@ -100,6 +107,44 @@ This produces two binaries:
 
 - `sdl2htmlmaniac`: the renderer.
 - `shm-cli`: the IPC command-line utility.
+
+### Android
+
+Prerequisites:
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+cargo install cargo-ndk
+```
+
+Build the APK:
+
+```sh
+./build-android.sh
+```
+
+Or manually:
+
+```sh
+# Build Rust native library
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 -p 21 build --release
+
+# Build APK
+cd android && gradle assembleDebug
+```
+
+The APK is debug-signed and installable on Android 5.0+ devices.
+
+## Android Touch Features
+
+On Android, the renderer uses native touch events (not mouse translation):
+
+- **Touch events**: `touchstart`, `touchmove`, `touchend`, `touchcancel`, `tap`, `longpress`, `swipe`
+- **CSS `:active`**: applied while a finger is touching an element
+- **Touch event listeners**: register commands via IPC or HTML attributes
+- **FPS overlay**: toggleable on-screen frame rate display
+- **Scroll**: drag to scroll the document
+- **Tap**: activates links, checkboxes, selects, and summary/details elements
 
 ## Run
 

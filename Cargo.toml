@@ -5,6 +5,10 @@ edition = "2021"
 description = "HTML renderer in Rust using SDL2"
 license = "MIT"
 
+[lib]
+name = "sdl2htmlmaniac"
+crate-type = ["lib", "cdylib"]
+
 [dependencies]
 # HTML parsing
 html5ever = "0.27"
@@ -15,8 +19,8 @@ markup5ever_rcdom = "0.3"
 cssparser = "0.31"
 selectors = "0.26"
 
-# SDL2
-sdl2 = { version = "0.38" }
+# SDL2 - bundled feature builds SDL2 from source (needed for Android)
+sdl2 = { version = "0.38", features = ["bundled"] }
 
 # Fonts
 fontdue = "0.9"
@@ -28,6 +32,7 @@ resvg = "0.45"
 tiny-skia = "0.11"
 
 # IPC (cross-platform: Unix sockets on Linux/macOS, named pipes on Windows)
+# Disabled on Android (not meaningful for mobile)
 interprocess = "2"
 
 # Serialization
@@ -45,11 +50,16 @@ data-url = "0.3"
 # Geometry
 euclid = "0.22"
 
+# Android JNI (only on Android target)
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
 [features]
 default = ["media-mpv"]
 # Enables <video> playback via libmpv's software render API.
 # If libmpv is not installed at build time, video gracefully falls back to
 # showing the poster / a placeholder.
+# Disabled on Android (no libmpv).
 media-mpv = []
 
 [lints.rust]
