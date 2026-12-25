@@ -20,7 +20,7 @@ command -v gradle &> /dev/null || {
 # Build Rust for Android (ARM64, ARMv7, x86, x86_64)
 echo "Building Rust native library for Android..."
 export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 -p 21 build --release
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 --platform 21 build --release
 
 # Copy native libraries
 echo "Copying native libraries..."

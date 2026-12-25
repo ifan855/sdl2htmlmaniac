@@ -127,7 +127,7 @@ Or manually:
 
 ```sh
 # Build Rust native library
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 -p 21 build --release
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 --platform 21 build --release
 
 # Build APK
 cd android && gradle assembleDebug
