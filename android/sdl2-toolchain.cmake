@@ -1,0 +1,4 @@
+set(ANDROID_ABI "$ENV{ANDROID_ABI}")
+set(ANDROID_PLATFORM "$ENV{ANDROID_PLATFORM}")
+include("$ENV{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake")
+set(ANDROID_NDK "$ENV{ANDROID_NDK_HOME}")

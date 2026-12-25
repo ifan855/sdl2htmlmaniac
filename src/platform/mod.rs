@@ -169,7 +169,7 @@ pub mod android_fonts {
                     "NotoSerif-Regular.ttf"
                 }
             }
-            ("monospace" | "monospace", _, _) => "DroidSansMono.ttf",
+            ("monospace", _, _) => "DroidSansMono.ttf",
             _ => "Roboto-Regular.ttf",
         };
         let path = format!("/system/fonts/{}", font_name);

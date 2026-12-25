@@ -9,7 +9,7 @@
 use std::sync::Once;
 
 use jni::objects::{JClass, JObject};
-use jni::sys::{jint, jstring};
+use jni::sys::jint;
 use jni::JNIEnv;
 
 use crate::android::AndroidApp;
@@ -24,13 +24,13 @@ static INIT: Once = Once::new();
 /// 3. Starts the touch-enabled event loop
 #[no_mangle]
 pub extern "C" fn Java_org_libsdl_app_SDLActivity_nativeInit(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     activity: JObject,
 ) -> jint {
     INIT.call_once(|| {
         // Initialize the Android asset manager via JNI
-        init_android_assets(&env, &activity);
+        init_android_assets(&mut env, &activity);
 
         // Initialize logging
         env_logger::init();
@@ -42,12 +42,11 @@ pub extern "C" fn Java_org_libsdl_app_SDLActivity_nativeInit(
         match AndroidApp::new(demo_html.to_string()) {
             Ok(mut app) => {
                 // Set viewport size (will be updated by SDL window events)
-                app.ctx.viewport_width = 1080.0;
-                app.ctx.viewport_height = 1920.0;
+                app.set_viewport(1080.0, 1920.0);
                 app.relayout();
 
                 // Run the SDL2 event loop with touch support
-                run_android_loop(app, env, activity);
+                run_android_loop(app);
             }
             Err(e) => {
                 eprintln!("Failed to create Android app: {}", e);
@@ -58,7 +57,7 @@ pub extern "C" fn Java_org_libsdl_app_SDLActivity_nativeInit(
 }
 
 /// Initialize the Android asset manager so we can read files from assets.
-fn init_android_assets(env: &JNIEnv, activity: &JObject) {
+fn init_android_assets(env: &mut JNIEnv, activity: &JObject) {
     // Get the AssetManager from the activity
     let result = env
         .call_method(activity, "getAssets", "()Landroid/content/res/AssetManager;", &[])
@@ -71,9 +70,8 @@ fn init_android_assets(env: &JNIEnv, activity: &JObject) {
 }
 
 /// The main Android event loop using SDL2.
-fn run_android_loop(mut app: AndroidApp, env: JNIEnv, activity: JObject) {
+fn run_android_loop(mut app: AndroidApp) {
     use sdl2::event::Event;
-    use sdl2::touch::{FingerId, TouchId};
 
     // Initialize SDL2
     let sdl_context = match sdl2::init() {
@@ -119,7 +117,8 @@ fn run_android_loop(mut app: AndroidApp, env: JNIEnv, activity: JObject) {
         }
     };
 
-    let mut renderer = render::Renderer::new(&mut canvas);
+    let (mut window_width, mut window_height) = canvas.output_size().unwrap_or((1080, 1920));
+    let mut renderer = crate::render::Renderer::new(&mut canvas);
     let mut running = true;
 
     while running {
@@ -138,8 +137,11 @@ fn run_android_loop(mut app: AndroidApp, env: JNIEnv, activity: JObject) {
                     ..
                 } => {
                     // Convert normalized coordinates (0.0-1.0) to pixels
-                    let (w, h) = canvas.output_size().unwrap_or((1080, 1920));
-                    app.handle_touch_down(finger_id, x * w as f32, y * h as f32);
+                    app.handle_touch_down(
+                        finger_id,
+                        x * window_width as f32,
+                        y * window_height as f32,
+                    );
                 }
                 Event::FingerMotion {
                     touch_id: _,
@@ -148,8 +150,11 @@ fn run_android_loop(mut app: AndroidApp, env: JNIEnv, activity: JObject) {
                     y,
                     ..
                 } => {
-                    let (w, h) = canvas.output_size().unwrap_or((1080, 1920));
-                    app.handle_touch_move(finger_id, x * w as f32, y * h as f32);
+                    app.handle_touch_move(
+                        finger_id,
+                        x * window_width as f32,
+                        y * window_height as f32,
+                    );
                 }
                 Event::FingerUp {
                     touch_id: _,
@@ -162,8 +167,9 @@ fn run_android_loop(mut app: AndroidApp, env: JNIEnv, activity: JObject) {
                     win_event: sdl2::event::WindowEvent::Resized(w, h),
                     ..
                 } => {
-                    app.ctx.viewport_width = w as f32;
-                    app.ctx.viewport_height = h as f32;
+                    window_width = w as u32;
+                    window_height = h as u32;
+                    app.set_viewport(w as f32, h as f32);
                     app.relayout();
                 }
                 _ => {}

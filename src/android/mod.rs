@@ -13,28 +13,23 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use sdl2::event::Event;
-use sdl2::touch::{FingerId, TouchId};
+use anyhow::Result;
 
-use sdl2htmlmaniac::animation::AnimationEngine;
-use sdl2htmlmaniac::assets::AssetStore;
-use sdl2htmlmaniac::css::parser::StyleSheet;
-use sdl2htmlmaniac::css::{self, Keyframe};
-use sdl2htmlmaniac::events::{EventListener, EventSystem};
-use sdl2htmlmaniac::html;
-use sdl2htmlmaniac::layout::{
-    find_box_by_element, layout_document, LayoutBox, LayoutContext,
+use crate::animation::AnimationEngine;
+use crate::assets::AssetStore;
+use crate::css::parser::{self, StyleSheet};
+use crate::css::{self, Keyframe};
+use crate::events::{EventListener, EventSystem};
+use crate::html;
+use crate::layout::{
+    find_box_by_element, layout_document, LayoutBox, LayoutContext, PixelPoint,
 };
-use sdl2htmlmaniac::render;
-
-/// Target frame time: 60 Hz.
-const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
+use crate::render;
 
 /// Touch state for a single finger.
 #[derive(Clone)]
 struct TouchState {
-    finger_id: FingerId,
+    finger_id: i64,
     start_x: f32,
     start_y: f32,
     current_x: f32,
@@ -65,11 +60,11 @@ const SWIPE_VELOCITY_THRESHOLD: f32 = 500.0;
 /// Manages touch state and dispatches touch events.
 pub struct TouchManager {
     /// Active touches by finger ID
-    touches: std::collections::HashMap<FingerId, TouchState>,
+    touches: std::collections::HashMap<i64, TouchState>,
     /// Currently active (touch-down) element for :active CSS
     active_element: Option<html::Handle>,
     /// Long press timer state
-    long_press_candidate: Option<(FingerId, Instant, html::Handle)>,
+    long_press_candidate: Option<(i64, Instant, html::Handle)>,
 }
 
 impl TouchManager {
@@ -84,7 +79,7 @@ impl TouchManager {
     /// Handle a touch down event. Returns the element that was touched.
     pub fn on_touch_down(
         &mut self,
-        finger_id: FingerId,
+        finger_id: i64,
         x: f32,
         y: f32,
         layout: &LayoutBox,
@@ -117,7 +112,7 @@ impl TouchManager {
     }
 
     /// Handle a touch move event. Returns true if the touch moved beyond slop.
-    pub fn on_touch_move(&mut self, finger_id: FingerId, x: f32, y: f32) -> bool {
+    pub fn on_touch_move(&mut self, finger_id: i64, x: f32, y: f32) -> bool {
         if let Some(touch) = self.touches.get_mut(&finger_id) {
             touch.current_x = x;
             touch.current_y = y;
@@ -137,7 +132,7 @@ impl TouchManager {
     /// Handle a touch up event. Returns (element, is_tap, is_long_press, velocity).
     pub fn on_touch_up(
         &mut self,
-        finger_id: FingerId,
+        finger_id: i64,
         layout: &LayoutBox,
         scroll_y: f32,
     ) -> Option<TouchResult> {
@@ -181,7 +176,7 @@ impl TouchManager {
     }
 
     /// Handle touch cancel.
-    pub fn on_touch_cancel(&mut self, finger_id: FingerId) {
+    pub fn on_touch_cancel(&mut self, finger_id: i64) {
         self.touches.remove(&finger_id);
         self.active_element = None;
         self.long_press_candidate = None;
@@ -189,14 +184,12 @@ impl TouchManager {
 
     /// Check if a long press should fire (call periodically in the event loop).
     pub fn check_long_press(&mut self) -> Option<html::Handle> {
-        if let Some((finger_id, start_time, ref element)) = self.long_press_candidate {
-            if start_time.elapsed() >= LONG_PRESS_THRESHOLD {
-                // Verify finger hasn't moved
-                if let Some(touch) = self.touches.get(&finger_id) {
-                    if !touch.moved {
-                        self.long_press_candidate = None;
-                        return Some(element.clone());
-                    }
+        let (finger_id, start_time, element) = self.long_press_candidate.clone()?;
+        if start_time.elapsed() >= LONG_PRESS_THRESHOLD {
+            if let Some(touch) = self.touches.get(&finger_id) {
+                if !touch.moved {
+                    self.long_press_candidate = None;
+                    return Some(element);
                 }
             }
         }
@@ -222,8 +215,19 @@ pub struct TouchResult {
 
 /// Pick the topmost element at the given coordinates.
 fn pick_element_at(layout: &LayoutBox, x: f32, y: f32) -> Option<html::Handle> {
-    // Use the existing pick_box function from layout
-    sdl2htmlmaniac::layout::pick_box(layout, x, y).map(|b| b.element.clone())
+    fn pick_box(root: &LayoutBox, x: f32, y: f32) -> Option<&LayoutBox> {
+        if !root.rect.contains(PixelPoint::new(x, y)) {
+            return None;
+        }
+        for child in root.children.iter().rev() {
+            if let Some(found) = pick_box(child, x, y) {
+                return Some(found);
+            }
+        }
+        Some(root)
+    }
+
+    pick_box(layout, x, y).map(|b| b.element.clone())
 }
 
 /// Android application state.
@@ -249,7 +253,7 @@ impl AndroidApp {
     pub fn new(html_source: String) -> Result<Self> {
         let dom = html::parse_html(&html_source);
         let mut stylesheets = Vec::new();
-        sdl2htmlmaniac::css::parser::collect_inline_styles(&dom, &mut stylesheets, None);
+        collect_inline_styles(&dom, &mut stylesheets);
 
         let mut keyframes = std::collections::HashMap::new();
         for sheet in &stylesheets {
@@ -292,7 +296,12 @@ impl AndroidApp {
         self.dirty = false;
     }
 
-    pub fn handle_touch_down(&mut self, finger_id: FingerId, x: f32, y: f32) {
+    pub fn set_viewport(&mut self, width: f32, height: f32) {
+        self.ctx.viewport_width = width;
+        self.ctx.viewport_height = height;
+    }
+
+    pub fn handle_touch_down(&mut self, finger_id: i64, x: f32, y: f32) {
         if let Some(element) = self
             .touch_manager
             .on_touch_down(finger_id, x, y, &self.layout, self.scroll_y)
@@ -305,7 +314,7 @@ impl AndroidApp {
         }
     }
 
-    pub fn handle_touch_move(&mut self, finger_id: FingerId, x: f32, y: f32) {
+    pub fn handle_touch_move(&mut self, finger_id: i64, x: f32, y: f32) {
         let moved = self.touch_manager.on_touch_move(finger_id, x, y);
         if moved {
             // Dispatch touchmove event on the active element
@@ -321,7 +330,7 @@ impl AndroidApp {
         }
     }
 
-    pub fn handle_touch_up(&mut self, finger_id: FingerId) {
+    pub fn handle_touch_up(&mut self, finger_id: i64) {
         if let Some(result) = self
             .touch_manager
             .on_touch_up(finger_id, &self.layout, self.scroll_y)
@@ -349,7 +358,7 @@ impl AndroidApp {
         }
     }
 
-    pub fn handle_touch_cancel(&mut self, finger_id: FingerId) {
+    pub fn handle_touch_cancel(&mut self, finger_id: i64) {
         self.touch_manager.on_touch_cancel(finger_id);
         if let Some(ref element) = self.touch_manager.active_element().cloned() {
             self.set_active_state(element, false);
@@ -393,46 +402,59 @@ impl AndroidApp {
     }
 
     fn get_pseudo_declarations(&self, element: &html::Handle, pseudo: &str) -> Vec<(String, String)> {
-        let mut result = Vec::new();
+        let parent = html::element_parent_handle(element);
+        let (siblings, index) = match parent {
+            Some(p) => {
+                let element_children: Vec<html::Handle> = html::children(&p)
+                    .into_iter()
+                    .filter(html::is_element)
+                    .collect();
+                let index = element_children
+                    .iter()
+                    .position(|h| Rc::ptr_eq(h, element))
+                    .unwrap_or(0);
+                (element_children, index)
+            }
+            None => (Vec::new(), 0),
+        };
+
+        let env = parser::MediaEnv::new(self.ctx.viewport_width, self.ctx.viewport_height);
+        let mut matched: Vec<(u32, &parser::StyleRule)> = Vec::new();
         for sheet in &self.stylesheets {
             for rule in &sheet.rules {
-                if let Some(ref rule_pseudo) = rule.pseudo {
-                    if rule_pseudo == pseudo {
-                        // Check if selector matches (simplified: just check tag/class)
-                        if self.selector_matches_simple(element, &rule.selector) {
-                            for decl in &rule.declarations {
-                                result.push((
-                                    decl.property.clone(),
-                                    css::declaration_to_string(&decl.value),
-                                ));
-                            }
-                        }
+                if rule.pseudo.is_some() {
+                    continue;
+                }
+                if let Some(ref media) = rule.media {
+                    if !parser::media_matches(media, &env) {
+                        continue;
+                    }
+                }
+                for selector in &rule.selectors {
+                    if selector_matches_pseudo(selector, element, &siblings, index, pseudo) {
+                        matched.push((css::selector_specificity(selector), rule));
+                        break;
                     }
                 }
             }
         }
-        result
-    }
 
-    fn selector_matches_simple(&self, element: &html::Handle, selector: &str) -> bool {
-        // Simplified selector matching for :active styles
-        // Handles: tag, .class, #id, tag.class
-        let selector = selector.trim();
-        if selector.starts_with('#') {
-            let id = &selector[1..];
-            return html::get_id(element).as_deref() == Some(id);
+        matched.sort_by_key(|(specificity, _)| *specificity);
+        let mut result: Vec<(String, String)> = Vec::new();
+        for (_, rule) in matched {
+            for decl in &rule.declarations {
+                if decl.property.starts_with("--") {
+                    continue;
+                }
+                let value = css::declaration_to_string(&decl.value);
+                if let Some(existing) = result.iter_mut().find(|(p, _)| p == &decl.property) {
+                    existing.1 = value;
+                } else {
+                    result.push((decl.property.clone(), value));
+                }
+            }
         }
-        if selector.starts_with('.') {
-            let class = &selector[1..];
-            return html::get_classes(element).iter().any(|c| c == class);
-        }
-        // Tag name (possibly with .class)
-        if let Some((tag, class)) = selector.split_once('.') {
-            let tag_matches = html::tag_name(element).as_deref() == Some(tag);
-            let class_matches = html::get_classes(element).iter().any(|c| c == class);
-            return tag_matches && class_matches;
-        }
-        html::tag_name(element).as_deref() == Some(selector)
+        result
     }
 
     fn activate_element(&mut self, element: &html::Handle) {
@@ -467,9 +489,9 @@ impl AndroidApp {
                 html::tag_name(h).as_deref() == Some("details")
             }) {
                 if html::get_attribute(&details, "open").is_some() {
-                    html::remove_dom_attribute(&details, "open");
+                    remove_dom_attribute(&details, "open");
                 } else {
-                    html::set_dom_attribute(&details, "open", "");
+                    set_dom_attribute(&details, "open", "");
                 }
                 self.dirty = true;
             }
@@ -482,9 +504,9 @@ impl AndroidApp {
             .to_lowercase();
         if input_type == "checkbox" {
             if html::get_attribute(element, "checked").is_some() {
-                html::remove_dom_attribute(element, "checked");
+                remove_dom_attribute(element, "checked");
             } else {
-                html::set_dom_attribute(element, "checked", "");
+                set_dom_attribute(element, "checked", "");
             }
             self.dirty = true;
         }
@@ -507,9 +529,9 @@ impl AndroidApp {
         };
         for (index, option) in options.iter().enumerate() {
             if index == next {
-                html::set_dom_attribute(option, "selected", "");
+                set_dom_attribute(option, "selected", "");
             } else {
-                html::remove_dom_attribute(option, "selected");
+                remove_dom_attribute(option, "selected");
             }
         }
         self.dirty = true;
@@ -535,8 +557,8 @@ impl AndroidApp {
         }
     }
 
-    fn handle_command(&mut self, command: sdl2htmlmaniac::ipc::Command) -> sdl2htmlmaniac::ipc::Response {
-        use sdl2htmlmaniac::ipc::{Command, Response};
+    fn handle_command(&mut self, command: crate::ipc::Command) -> crate::ipc::Response {
+        use crate::ipc::{Command, Response};
         match command {
             Command::AddEventListener { selector, event, command } => {
                 self.events.add_listener(EventListener {
@@ -553,7 +575,7 @@ impl AndroidApp {
             Command::SetStyle { selector, property, value } => {
                 let matches = css::find_all_matches(&self.dom.document, &selector);
                 for element in matches {
-                    html::set_dom_attribute(&element, &format!("data-style-{}", property), &value);
+                    set_dom_attribute(&element, &format!("data-style-{}", property), &value);
                 }
                 self.dirty = true;
                 Response::Ok
@@ -588,7 +610,7 @@ impl AndroidApp {
         self.show_fps = !self.show_fps;
     }
 
-    pub fn render_fps_overlay(&self, renderer: &mut render::Renderer) {
+    pub fn render_fps_overlay(&self, _renderer: &mut render::Renderer) {
         if !self.show_fps {
             return;
         }
@@ -658,4 +680,200 @@ fn closest_ancestor(
         cursor = html::element_parent_handle(&current);
     }
     None
+}
+
+fn collect_inline_styles(dom: &html::RcDom, stylesheets: &mut Vec<StyleSheet>) {
+    let style_elements = html::find_all(&dom.document, &|h| {
+        html::tag_name(h).as_deref() == Some("style")
+    });
+    for style_el in style_elements {
+        let css_text = html::text_content(&style_el);
+        if !css_text.trim().is_empty() {
+            stylesheets.push(StyleSheet::parse(&css_text));
+        }
+    }
+}
+
+fn remove_dom_attribute(element: &html::Handle, name: &str) {
+    use markup5ever::LocalName;
+    use markup5ever_rcdom::NodeData;
+
+    if let NodeData::Element { attrs, .. } = &element.data {
+        let local: LocalName = name.to_lowercase().as_str().into();
+        let mut borrowed = attrs.borrow_mut();
+        borrowed.retain(|a| a.name.local != local);
+    }
+}
+
+fn set_dom_attribute(element: &html::Handle, name: &str, value: &str) {
+    use markup5ever::{Attribute, LocalName, Namespace, QualName};
+    use markup5ever_rcdom::NodeData;
+
+    if let NodeData::Element { attrs, .. } = &element.data {
+        let local: LocalName = name.to_lowercase().as_str().into();
+        let mut borrowed = attrs.borrow_mut();
+        if let Some(existing) = borrowed.iter_mut().find(|a| a.name.local == local) {
+            existing.value = value.into();
+        } else {
+            borrowed.push(Attribute {
+                name: QualName {
+                    prefix: None,
+                    ns: Namespace::from(""),
+                    local,
+                },
+                value: value.into(),
+            });
+        }
+    }
+}
+
+fn selector_matches_pseudo(
+    selector: &parser::Selector,
+    element: &html::Handle,
+    siblings: &[html::Handle],
+    index: usize,
+    pseudo: &str,
+) -> bool {
+    use parser::{Selector, SimpleSelector};
+
+    if let Selector::PseudoClass(inner, p) = selector {
+        if p == pseudo {
+            return selector_matches_base(inner, element, siblings, index);
+        }
+        return false;
+    }
+
+    if let Selector::Compound(parts) = selector {
+        let has = parts
+            .iter()
+            .any(|p| matches!(p, SimpleSelector::PseudoClass(s) if s == pseudo));
+        if !has {
+            return false;
+        }
+        return parts.iter().all(|p| match p {
+            SimpleSelector::PseudoClass(s) if s == pseudo => true,
+            SimpleSelector::PseudoClass(_) => false,
+            other => simple_matches(other, element, siblings, index),
+        });
+    }
+
+    match selector {
+        Selector::Descendant(anc, desc) => {
+            if !selector_matches_pseudo(desc, element, siblings, index, pseudo) {
+                return false;
+            }
+            let mut current = html::element_parent_handle(element);
+            while let Some(parent) = current {
+                if selector_matches_base(anc, &parent, &[], 0) {
+                    return true;
+                }
+                current = html::element_parent_handle(&parent);
+            }
+            false
+        }
+        Selector::Child(parent_selector, child_selector) => {
+            if !selector_matches_pseudo(child_selector, element, siblings, index, pseudo) {
+                return false;
+            }
+            if let Some(parent) = html::element_parent_handle(element) {
+                return selector_matches_base(parent_selector, &parent, &[], 0);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn selector_matches_base(
+    selector: &parser::Selector,
+    element: &html::Handle,
+    siblings: &[html::Handle],
+    index: usize,
+) -> bool {
+    use parser::Selector;
+    match selector {
+        Selector::Universal => true,
+        Selector::Type(tag) => html::tag_name(element).as_deref() == Some(tag.as_str()),
+        Selector::Class(class) => html::has_class(element, class),
+        Selector::Id(id) => html::get_id(element).as_deref() == Some(id.as_str()),
+        Selector::Compound(parts) => parts
+            .iter()
+            .all(|p| simple_matches(p, element, siblings, index)),
+        Selector::Descendant(anc, desc) => {
+            if !selector_matches_base(desc, element, siblings, index) {
+                return false;
+            }
+            let mut current = html::element_parent_handle(element);
+            while let Some(parent) = current {
+                if selector_matches_base(anc, &parent, &[], 0) {
+                    return true;
+                }
+                current = html::element_parent_handle(&parent);
+            }
+            false
+        }
+        Selector::Child(parent_selector, child_selector) => {
+            if !selector_matches_base(child_selector, element, siblings, index) {
+                return false;
+            }
+            if let Some(parent) = html::element_parent_handle(element) {
+                return selector_matches_base(parent_selector, &parent, &[], 0);
+            }
+            false
+        }
+        _ => css::matches_selector(
+            element,
+            &simple_selector_fallback(selector),
+            siblings,
+            index,
+        ),
+    }
+}
+
+fn simple_matches(
+    selector: &parser::SimpleSelector,
+    element: &html::Handle,
+    siblings: &[html::Handle],
+    index: usize,
+) -> bool {
+    use parser::SimpleSelector;
+    match selector {
+        SimpleSelector::Universal => true,
+        SimpleSelector::Type(tag) => html::tag_name(element).as_deref() == Some(tag.as_str()),
+        SimpleSelector::Class(class) => html::has_class(element, class),
+        SimpleSelector::Id(id) => html::get_id(element).as_deref() == Some(id.as_str()),
+        SimpleSelector::AttributePresent(name) => html::get_attribute(element, name).is_some(),
+        SimpleSelector::AttributeEquals(name, value) => {
+            html::get_attribute(element, name).as_deref() == Some(value.as_str())
+        }
+        SimpleSelector::AttributeIncludes(name, value) => html::get_attribute(element, name)
+            .map(|v| v.split_whitespace().any(|w| w == value))
+            .unwrap_or(false),
+        SimpleSelector::AttributeStartsWith(name, value) => html::get_attribute(element, name)
+            .map(|v| v.starts_with(value))
+            .unwrap_or(false),
+        SimpleSelector::AttributeEndsWith(name, value) => html::get_attribute(element, name)
+            .map(|v| v.ends_with(value))
+            .unwrap_or(false),
+        SimpleSelector::AttributeSubstring(name, value) => html::get_attribute(element, name)
+            .map(|v| v.contains(value))
+            .unwrap_or(false),
+        SimpleSelector::AttributeDashEquals(name, value) => html::get_attribute(element, name)
+            .map(|v| v == *value || v.starts_with(&format!("{}-", value)))
+            .unwrap_or(false),
+        SimpleSelector::FirstChild => index == 0,
+        SimpleSelector::LastChild => index + 1 == siblings.len(),
+        _ => true,
+    }
+}
+
+fn simple_selector_fallback(selector: &parser::Selector) -> String {
+    use parser::Selector;
+    match selector {
+        Selector::Type(tag) => tag.clone(),
+        Selector::Class(class) => format!(".{}", class),
+        Selector::Id(id) => format!("#{}", id),
+        Selector::Universal => "*".to_string(),
+        _ => "*".to_string(),
+    }
 }
