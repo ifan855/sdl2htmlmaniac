@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.libsdl.app"
     android:versionCode="1"
     android:versionName="0.1.0">
 
@@ -17,7 +16,7 @@
         <activity
             android:name="org.libsdl.app.SDLActivity"
             android:label="sdl2htmlmaniac"
-            android:configChanges="layoutDirection|locale|grid|screenSize|orientation|keyboard|keyboardHidden|navigation"
+            android:configChanges="layoutDirection|locale|screenSize|orientation|keyboard|keyboardHidden|navigation"
             android:launchMode="singleInstance"
             android:screenOrientation="sensorLandscape"
             android:exported="true">
