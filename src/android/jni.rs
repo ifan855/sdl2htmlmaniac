@@ -1,71 +1,75 @@
-//! JNI entry point for Android.
+//! Android entry point: `SDL_main`.
 //!
-//! This module provides the `nativeInit` function called from Java
-//! `SDLActivity.onStart()`. It initializes SDL2 and starts the Rust
-//! application with touch event handling.
+//! The stock SDLActivity.java (see android/) creates the SurfaceView on
+//! the UI thread, then spawns a native thread that calls libSDL2's
+//! `nativeRunMain`, which dlopens libmain.so (our cdylib, staged under
+//! that name by android/copy-native-libs.sh) and invokes `SDL_main`.
+//! Window creation, the event loop and rendering all happen here, on
+//! SDL's thread, exactly like the desktop build's `main`.
+//!
+//! (The previous design exported a JNI `nativeInit` that ran the whole
+//! SDL loop synchronously on the UI thread with no SurfaceView present;
+//! SDL then had no surface to attach to and the app died on launch.)
 
 #![cfg(target_os = "android")]
 
-use std::sync::Once;
-
-use jni::objects::{JClass, JObject};
-use jni::sys::jint;
-use jni::JNIEnv;
+use std::ffi::c_void;
 
 use crate::android::AndroidApp;
 
-static INIT: Once = Once::new();
-
-/// Called from Java: org.libsdl.app.SDLActivity.nativeInit(Object activity)
-///
-/// This is the entry point for the Android app. It:
-/// 1. Initializes the SDL2 library
-/// 2. Loads the built-in demo HTML
-/// 3. Starts the touch-enabled event loop
-#[no_mangle]
-pub extern "C" fn Java_org_libsdl_app_SDLActivity_nativeInit(
-    mut env: JNIEnv,
-    _class: JClass,
-    activity: JObject,
-) -> jint {
-    INIT.call_once(|| {
-        // Initialize the Android asset manager via JNI
-        init_android_assets(&mut env, &activity);
-
-        // Initialize logging
-        env_logger::init();
-
-        // Get the demo HTML embedded at compile time
-        let demo_html = include_str!("../../assets/demo.html");
-
-        // Create the Android app
-        match AndroidApp::new(demo_html.to_string()) {
-            Ok(mut app) => {
-                // Set viewport size (will be updated by SDL window events)
-                app.set_viewport(1080.0, 1920.0);
-                app.relayout();
-
-                // Run the SDL2 event loop with touch support
-                run_android_loop(app);
-            }
-            Err(e) => {
-                eprintln!("Failed to create Android app: {}", e);
-            }
-        }
-    });
-    0
+// libSDL2: JNIEnv / activity accessors (since SDL 2.0.0). Both return
+// void*/jobject behind an opaque pointer per SDL_system.h.
+extern "C" {
+    fn SDL_AndroidGetJNIEnv() -> *mut c_void;
+    fn SDL_AndroidGetActivity() -> *mut c_void;
 }
 
-/// Initialize the Android asset manager so we can read files from assets.
-fn init_android_assets(env: &mut JNIEnv, activity: &JObject) {
-    // Get the AssetManager from the activity
-    let result = env
-        .call_method(activity, "getAssets", "()Landroid/content/res/AssetManager;", &[])
-        .and_then(|obj| obj.l().map_err(|e| e.into()));
+// libandroid: build an AAssetManager* Java-side for native asset reads.
+#[link(name = "android")]
+extern "C" {
+    fn AAssetManager_fromJava(env: *mut c_void, activity: *mut c_void) -> *mut c_void;
+}
 
-    if let Ok(asset_manager) = result {
-        let manager_ptr = asset_manager.as_raw() as usize;
-        crate::platform::android_assets::init_asset_manager(manager_ptr);
+/// Give the asset store the activity's AssetManager so APK assets
+/// (images, fonts) resolve on Android. Best-effort: the demo HTML is
+/// embedded at compile time, so a failure only affects external files.
+fn init_android_assets() {
+    unsafe {
+        let env = SDL_AndroidGetJNIEnv();
+        let activity = SDL_AndroidGetActivity();
+        if env.is_null() || activity.is_null() {
+            return;
+        }
+        let manager = AAssetManager_fromJava(env, activity);
+        if !manager.is_null() {
+            crate::platform::android_assets::init_asset_manager(manager as usize);
+        }
+    }
+}
+
+/// Called by libSDL2 on the SDL thread via SDLActivity.nativeRunMain.
+/// Runs the touch-enabled event loop until SDL_QUIT (back button / swipe
+/// away), then returns and SDLActivity finishes the activity.
+#[no_mangle]
+pub extern "C" fn SDL_main(
+    _argc: std::os::raw::c_int,
+    _argv: *mut *mut std::os::raw::c_char,
+) -> std::os::raw::c_int {
+    let _ = env_logger::try_init();
+    init_android_assets();
+
+    // Get the demo HTML embedded at compile time
+    let demo_html = include_str!("../../assets/demo.html");
+
+    match AndroidApp::new(demo_html.to_string()) {
+        Ok(app) => {
+            run_android_loop(app);
+            0
+        }
+        Err(e) => {
+            eprintln!("Failed to create Android app: {}", e);
+            1
+        }
     }
 }
 
@@ -73,7 +77,7 @@ fn init_android_assets(env: &mut JNIEnv, activity: &JObject) {
 fn run_android_loop(mut app: AndroidApp) {
     use sdl2::event::Event;
 
-    // Initialize SDL2
+    // Initialize SDL2 (on the SDL thread, with SDLActivity's surface live)
     let sdl_context = match sdl2::init() {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -90,10 +94,13 @@ fn run_android_loop(mut app: AndroidApp) {
         }
     };
 
-    // Create window (fullscreen on Android)
+    // Fullscreen window attached to SDLActivity's SurfaceView. SDL
+    // Android ignores the requested size and reports the real surface
+    // size via output_size() and WindowEvent::Resized (rotation flips
+    // it — the layout follows instead of being locked to one aspect).
     let mut canvas = match video_subsystem
-        .window("sdl2htmlmaniac", 1080, 1920)
-        .position_centered()
+        .window("sdl2htmlmaniac", 1024, 768)
+        .fullscreen()
         .build()
     {
         Ok(window_builder) => match window_builder.into_canvas().build() {
@@ -117,7 +124,13 @@ fn run_android_loop(mut app: AndroidApp) {
         }
     };
 
-    let (mut window_width, mut window_height) = canvas.output_size().unwrap_or((1080, 1920));
+    // First layout at the REAL surface size (never a hardcoded portrait
+    // 1080x1920).
+    let (mut window_width, mut window_height) =
+        canvas.output_size().unwrap_or((1024, 768));
+    app.set_viewport(window_width as f32, window_height as f32);
+    app.relayout();
+
     let mut renderer = crate::render::Renderer::new(&mut canvas);
     let mut running = true;
 
@@ -176,7 +189,7 @@ fn run_android_loop(mut app: AndroidApp) {
             }
         }
 
-        // Tick the app (long press detection, FPS counter)
+        // Tick the app (long press detection, transitions/@keyframes, FPS)
         app.tick();
 
         // Relayout if dirty

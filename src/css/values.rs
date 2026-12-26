@@ -110,12 +110,27 @@ fn parse_rgb_color(s: &str) -> Option<Color> {
         return None;
     }
 
-    let r: u8 = parts[0].trim().parse().ok()?;
-    let g: u8 = parts[1].trim().parse().ok()?;
-    let b: u8 = parts[2].trim().parse().ok()?;
+    // Channels may be percentages (`rgb(100%, 0%, 50%)`).
+    let channel = |p: &str| -> Option<u8> {
+        let p = p.trim();
+        if let Some(pct) = p.strip_suffix('%') {
+            let v: f32 = pct.trim().parse().ok()?;
+            Some((v.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u8)
+        } else {
+            p.parse().ok()
+        }
+    };
+    let r: u8 = channel(parts[0])?;
+    let g: u8 = channel(parts[1])?;
+    let b: u8 = channel(parts[2])?;
 
     if is_rgba && parts.len() >= 4 {
-        let a: f32 = parts[3].trim().parse().ok()?;
+        let a_raw = parts[3].trim();
+        let a: f32 = if let Some(pct) = a_raw.strip_suffix('%') {
+            pct.trim().parse::<f32>().ok()? / 100.0
+        } else {
+            a_raw.parse().ok()?
+        };
         Some(Color::rgba(r, g, b, a.clamp(0.0, 1.0)))
     } else {
         Some(Color::rgb(r, g, b))

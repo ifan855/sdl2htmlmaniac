@@ -571,6 +571,120 @@ fn text_content_height(
     lines.len() as f32 * line_height_px(style, font_px)
 }
 
+/// Block-level tags for intrinsic-size walks. The walks cannot run the full
+/// cascade for every descendant, so display is approximated by tag: block
+/// children stack vertically (their widths contend by max), inline children
+/// share a line box (their widths add).
+fn intrinsic_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address" | "article" | "aside" | "blockquote" | "body" | "dd" | "details"
+            | "dialog" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure"
+            | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header"
+            | "hr" | "html" | "li" | "main" | "nav" | "ol" | "p" | "pre" | "section"
+            | "summary" | "table" | "ul"
+    )
+}
+
+/// Intrinsic width of a replaced descendant (attribute width where available,
+/// else the same rough defaults as `replaced::intrinsic_size`). `None` for
+/// non-replaced elements.
+fn intrinsic_replaced_width(node: &Handle) -> Option<f32> {
+    let tag = html::tag_name(node)?;
+    let attr_w = replaced::attr_size(node).map(|(w, _)| w);
+    let w = match tag.as_str() {
+        "img" | "video" | "canvas" | "svg" => attr_w.unwrap_or(0.0),
+        "input" => {
+            let ty = html::get_attribute(node, "type").unwrap_or_default();
+            match ty.to_ascii_lowercase().as_str() {
+                "checkbox" | "radio" => 13.0,
+                "range" => 129.0,
+                "color" => 40.0,
+                _ => attr_w.unwrap_or(160.0),
+            }
+        }
+        "select" => attr_w.unwrap_or(80.0),
+        "textarea" => {
+            let cols: f32 = html::get_attribute(node, "cols")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(20.0);
+            (cols * 8.0).max(40.0)
+        }
+        "button" => {
+            let chars = html::text_content(node).chars().count() as f32;
+            (chars * 8.0).max(48.0)
+        }
+        "progress" | "meter" => attr_w.unwrap_or(160.0),
+        _ => return None,
+    };
+    Some(w)
+}
+
+/// Min-content width of a subtree: the longest unbreakable word among all
+/// descendant text (plus replaced descendants' intrinsic widths), measured
+/// with the flex item's text options. Block and inline children both
+/// contribute by max — a line can break between inline elements, so only
+/// the widest unbreakable run floors the size. This replaces the old
+/// direct-text-only measurement, which sized items whose text lives inside
+/// child elements (e.g. `<p><code>flex: 1</code> …</p>`) at zero and let
+/// them shrink until words wrapped mid-phrase.
+fn descendant_min_content_width(node: &Handle, opts: &font_sys::TextOptions) -> f32 {
+    if let Some(text) = html::get_text(node) {
+        let mut longest = 0.0f32;
+        for word in text.split_whitespace() {
+            longest = longest.max(font_sys::measure_line(word, opts));
+        }
+        return longest;
+    }
+    if !html::is_element(node) {
+        return 0.0;
+    }
+    if let Some(w) = intrinsic_replaced_width(node) {
+        return w;
+    }
+    html::children(node)
+        .iter()
+        .map(|c| descendant_min_content_width(c, opts))
+        .fold(0.0, f32::max)
+}
+
+/// Max-content width of a subtree: unwrapped inline runs add up, block
+/// children contend by max. Used as the flex base size fallback
+/// (`flex-basis: auto` with no width) for items whose content is element
+/// children rather than direct text.
+fn descendant_max_content_width(node: &Handle, opts: &font_sys::TextOptions) -> f32 {
+    if let Some(text) = html::get_text(node) {
+        let collapsed: Vec<&str> = text.split_whitespace().collect();
+        if collapsed.is_empty() {
+            // Pure-whitespace node between inline elements still occupies a
+            // space on the unwrapped line.
+            return if text.is_empty() {
+                0.0
+            } else {
+                font_sys::measure_line(" ", opts)
+            };
+        }
+        return font_sys::measure_line(&collapsed.join(" "), opts);
+    }
+    if !html::is_element(node) {
+        return 0.0;
+    }
+    if let Some(w) = intrinsic_replaced_width(node) {
+        return w;
+    }
+    let block = html::tag_name(node)
+        .map(|t| intrinsic_block_tag(&t))
+        .unwrap_or(false);
+    let widths = html::children(node)
+        .iter()
+        .map(|c| descendant_max_content_width(c, opts));
+    if block {
+        widths.fold(0.0, f32::max)
+    } else {
+        widths.sum()
+    }
+}
+
 /// Estimated content height of an element: wrapped text and/or stacked
 /// element children. Used for auto sizing in flex and grid.
 fn estimated_content_height(
@@ -688,7 +802,14 @@ fn estimated_content_height(
             height += inline_line;
         }
         if !has_direct_text {
-            height = height.max(inline_stack);
+            if any_block_child {
+                // Inline runs and block children stack vertically (an image
+                // line followed by a caption block): taking max() dropped
+                // the caption's height and let it overflow the figure.
+                height += inline_stack;
+            } else {
+                height = height.max(inline_stack);
+            }
         }
     }
 
@@ -1047,34 +1168,142 @@ pub(crate) fn multicol_columns(
 
 /// Distribute already laid out boxes (laid out at column width) into columns.
 /// Returns the new boxes plus the bottom edge of the tallest column.
+///
+/// Balancing (`column-fill: balance`, the default): a box that crosses the
+/// per-column target height is split at a child boundary — a paragraph
+/// breaks between its lines, the fragment continuing at the top of the next
+/// column — instead of whole paragraphs jumping columns and leaving the
+/// first column twice as tall as the last.
 pub(crate) fn columnize(
-    mut boxes: Vec<LayoutBox>,
+    boxes: Vec<LayoutBox>,
     content: PixelRect,
     bottom: f32,
     multicol: &Multicol,
+    ctx: &LayoutContext,
 ) -> (Vec<LayoutBox>, f32) {
     let total = (bottom - content.origin.y).max(0.0);
     let target = (total / multicol.count as f32).max(1.0);
+    let mut out: Vec<LayoutBox> = Vec::new();
+    let mut pending: std::collections::VecDeque<LayoutBox> = boxes.into_iter().collect();
     let mut col = 0usize;
+    // Single-column flow y (relative to the content top) where the current
+    // column's first fragment starts.
     let mut column_start = 0.0f32;
-    let mut column_bottom = 0.0f32;
     let mut tallest = 0.0f32;
-    for child in boxes.iter_mut() {
+
+    // Can this box be split between its children? Only plain in-flow
+    // children — splitting around floats/abs-pos would detach them.
+    fn can_split(b: &LayoutBox) -> bool {
+        !b.children.is_empty()
+            && b.children
+                .iter()
+                .all(|c| c.style.position == Position::Static && c.style.float.trim().is_empty())
+    }
+
+    // Split `child` so the head fits in `avail` flow pixels (border-box
+    // height budget). Returns (head, tail) shells sharing the child's
+    // style; the tail's top padding/border/margin are zeroed because it is
+    // a continuation fragment, not a fresh box.
+    fn split_at_height(
+        child: &LayoutBox,
+        avail: f32,
+        ctx: &LayoutContext,
+    ) -> Option<(LayoutBox, LayoutBox)> {
+        let font_px = child.font_px(ctx);
+        let w = child.rect.width();
+        let bor_t = resolve(child.style.border_width.top.clone(), font_px, ctx, w);
+        let bor_b = resolve(child.style.border_width.bottom.clone(), font_px, ctx, w);
+        let pad_t = resolve(child.style.padding.top.clone(), font_px, ctx, w);
+        let pad_b = resolve(child.style.padding.bottom.clone(), font_px, ctx, w);
+        let content_top = child.rect.origin.y + bor_t + pad_t;
+        let avail_content = avail - bor_t - pad_t - pad_b - bor_b;
+        if avail_content <= 0.0 {
+            return None;
+        }
+        let mut idx = 0usize;
+        for (i, c) in child.children.iter().enumerate() {
+            if c.rect.max_y() - content_top <= avail_content {
+                idx = i + 1;
+            } else {
+                break;
+            }
+        }
+        if idx == 0 || idx >= child.children.len() {
+            return None;
+        }
+        let head_bottom = child.children[..idx]
+            .iter()
+            .map(|c| c.rect.max_y())
+            .fold(content_top, f32::max);
+        let mut head = child.clone();
+        head.children = child.children[..idx].to_vec();
+        head.rect.size.height = head_bottom - child.rect.origin.y + pad_b + bor_b;
+        head.style.margin.bottom = Length::Px(0.0);
+
+        let mut tail = child.clone();
+        tail.children = child.children[idx..].to_vec();
+        tail.style.margin.top = Length::Px(0.0);
+        tail.style.padding.top = Length::Px(0.0);
+        tail.style.border_width.top = Length::Px(0.0);
+        tail.rect.origin.y = tail
+            .children
+            .first()
+            .map(|c| c.rect.origin.y)
+            .unwrap_or(content_top);
+        let tail_bottom = tail
+            .children
+            .iter()
+            .map(|c| c.rect.max_y())
+            .fold(tail.rect.origin.y, f32::max);
+        tail.rect.size.height = tail_bottom - tail.rect.origin.y + pad_b + bor_b;
+        Some((head, tail))
+    }
+
+    while let Some(mut child) = pending.pop_front() {
         let rel_top = (child.rect.origin.y - content.origin.y).max(0.0);
         let rel_bottom = rel_top + child.rect.height();
-        if col + 1 < multicol.count && rel_top > column_start && rel_top - column_start >= target {
-            tallest = tallest.max(column_bottom);
+        // Column already past the target: break before this box.
+        if col + 1 < multicol.count
+            && rel_top > column_start
+            && rel_top - column_start >= target
+        {
             col += 1;
             column_start = rel_top;
-            column_bottom = 0.0;
+        }
+        // Box crosses the target boundary: split it at a child boundary so
+        // the columns balance line by line.
+        if col + 1 < multicol.count && rel_bottom - column_start > target && can_split(&child) {
+            let avail = target - (rel_top - column_start);
+            if avail > 0.0 {
+                if let Some((mut head, tail)) = split_at_height(&child, avail, ctx) {
+                    let head_h = head.rect.height();
+                    let new_x = content.origin.x + col as f32 * (multicol.width + multicol.gap);
+                    move_box_to(
+                        &mut head,
+                        new_x,
+                        content.origin.y + (rel_top - column_start),
+                    );
+                    tallest = tallest.max(rel_top - column_start + head_h);
+                    out.push(head);
+                    column_start = (tail.rect.origin.y - content.origin.y).max(0.0);
+                    pending.push_front(tail);
+                    col += 1;
+                    continue;
+                }
+            }
+            // Nothing fits here: move the whole box to the next column.
+            if rel_top > column_start {
+                col += 1;
+                column_start = rel_top;
+            }
         }
         let new_x = content.origin.x + col as f32 * (multicol.width + multicol.gap);
         let new_y = content.origin.y + (rel_top - column_start);
-        move_box_to(child, new_x, new_y);
-        column_bottom = column_bottom.max(rel_bottom - column_start);
+        move_box_to(&mut child, new_x, new_y);
+        tallest = tallest.max(rel_bottom - column_start);
+        out.push(child);
     }
-    tallest = tallest.max(column_bottom);
-    (boxes, content.origin.y + tallest)
+    (out, content.origin.y + tallest)
 }
 
 /// Direct text of flex/grid containers becomes an anonymous item at the top
@@ -1787,17 +2016,55 @@ fn layout_flex_container(
                 .fold(0.0f32, f32::max)
         };
 
+        // Automatic minimum size (flexbox §4.5): with `min-width: auto` the
+        // floor is the min-content size — the longest word across all
+        // descendant text (plus replaced descendants), plus padding/border
+        // — so flex shrinking can never clip a word
+        // mid-way ("@keyfram…"). An explicit min-width replaces it, and
+        // non-visible overflow opts out of the automatic minimum.
+        let min_main = if is_row {
+            let pad_lr = resolve(style.padding.left.clone(), item_font_px, ctx, container_width)
+                + resolve(style.padding.right.clone(), item_font_px, ctx, container_width);
+            let bor_lr = resolve(style.border_width.left.clone(), item_font_px, ctx, container_width)
+                + resolve(style.border_width.right.clone(), item_font_px, ctx, container_width);
+            if matches!(style.min_width, Length::Auto | Length::None) {
+                if style.overflow == Overflow::Visible {
+                    // Longest unbreakable run across ALL descendant text
+                    // (the item's own words usually live inside child
+                    // elements — <p><code>flex: 1</code>…</p> — where a
+                    // direct-text-only measure sees nothing and the item
+                    // collapses to zero).
+                    let opts = text_options(&style, item_font_px, main_container, ctx);
+                    let longest = descendant_min_content_width(&element, &opts);
+                    if longest > 0.0 {
+                        longest + pad_lr + bor_lr
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                resolve(style.min_width.clone(), item_font_px, ctx, container_width)
+            }
+        } else {
+            0.0
+        };
+
         // CSS flexbox §9.2: the flex base size comes from `flex-basis`; `auto`
         // defers to the main size property; only when both are auto does the
         // content size apply. (The engine previously ignored flex-basis
         // entirely, which broke `flex: 1` — basis 0 — and every explicit
         // basis value.)
         let content_main = if is_row {
-            if text_main_width > 0.0 {
-                text_main_width.min(container_width)
-            } else {
-                0.0
-            }
+            // Content-based base size: the unwrapped descendant max-content
+            // (direct text alone misses items whose words live inside child
+            // elements, which used to base-size at 0 and collapse).
+            let opts = text_options(&style, item_font_px, main_container, ctx);
+            let descendant_max = descendant_max_content_width(&element, &opts);
+            text_main_width
+                .max(descendant_max)
+                .min(container_width)
         } else {
             intrinsic_cross.max(0.0)
         };
@@ -1925,7 +2192,9 @@ fn layout_flex_container(
                     let it = &mut items[i];
                     if it.style.flex_shrink > 0.0 && it.base_size > 0.0 {
                         let scaled = it.style.flex_shrink * it.base_size;
-                        it.base_size = (it.base_size - overflow * (scaled / total_scaled)).max(0.0);
+                        // Never shrink through the automatic minimum size.
+                        it.base_size =
+                            (it.base_size - overflow * (scaled / total_scaled)).max(it.min_main);
                     }
                 }
             }

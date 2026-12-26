@@ -1069,7 +1069,7 @@ fn inherit_style(child: &mut ComputedStyle, parent: &ComputedStyle) {
 
 pub fn declaration_to_string(value: &DeclarationValue) -> String {
     match value {
-        DeclarationValue::Color(c) => format!("rgba({},{},{},{})", c.r, c.g, c.b, c.a),
+        DeclarationValue::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, c.a),
         DeclarationValue::Length(l) => l.to_string(),
         DeclarationValue::LengthPair(a, b) => format!("{} {}", a, b),
         DeclarationValue::LengthQuad(a, b, c, d) => format!("{} {} {} {}", a, b, c, d),
@@ -2487,9 +2487,19 @@ fn parse_border_shorthand(value: &DeclarationValue) -> (Option<Length>, Option<B
 }
 
 /// Parse border-radius, supporting 1-4 values and slash-separated horizontal/vertical radii.
+/// Elliptical radii (`10px 20px / 30px`) have no representation in `BoxSides`
+/// (one radius per corner), so the horizontal radii before the slash win —
+/// previously the vertical values silently shifted into the BR/BL slots.
 fn parse_border_radius(value: &DeclarationValue) -> BoxSides {
     fn from_list(items: &[DeclarationValue]) -> Option<BoxSides> {
-        let lengths: Vec<Length> = items.iter().filter_map(|v| v.as_length()).collect();
+        let horizontal: &[DeclarationValue] = match items
+            .iter()
+            .position(|v| matches!(v, DeclarationValue::Identify(s) | DeclarationValue::Raw(s) if s.trim() == "/"))
+        {
+            Some(slash) => &items[..slash],
+            None => items,
+        };
+        let lengths: Vec<Length> = horizontal.iter().filter_map(|v| v.as_length()).collect();
         match lengths.len() {
             1 => Some(BoxSides::all(lengths[0].clone())),
             2 => Some(BoxSides::from_quad(lengths[0].clone(), lengths[1].clone(), lengths[0].clone(), lengths[1].clone())),
@@ -2571,44 +2581,113 @@ fn parse_transition(value: &DeclarationValue) -> Vec<Transition> {
 
     let mut transitions = Vec::new();
     for part in parser::split_top_level(&s, ',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
+        // The shorthand may arrive comma-less: `transform 220ms, box-shadow
+        // 220ms` tokenises into a flat list and serialises back space-joined,
+        // so a property keyword following a complete item must start a new
+        // segment instead of overwriting the property (which used to leave
+        // only the LAST transitioned property animating).
+        let mut property: Option<String> = None;
+        let mut duration = Time(0.0, values::TimeUnit::Ms);
+        let mut delay = Time(0.0, values::TimeUnit::Ms);
+        let mut timing = Easing::Ease;
+        let mut timing_set = false;
+        let mut times = 0usize;
+        let mut started = false;
+        let mut flush = |transitions: &mut Vec<Transition>,
+                         property: &mut Option<String>,
+                         duration: Time,
+                         delay: Time,
+                         timing: Easing,
+                         started: bool| {
+            if started {
+                transitions.push(Transition {
+                    property: property
+                        .take()
+                        .unwrap_or_else(|| "all".to_string()),
+                    duration,
+                    timing_function: timing,
+                    delay,
+                });
+            }
+        };
+        for token in split_ws_parens(&part) {
+            let token = token.trim_end_matches(',');
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(t) = Time::parse(token) {
+                if times == 0 {
+                    duration = t;
+                } else if times == 1 {
+                    delay = t;
+                }
+                times += 1;
+                started = true;
+            } else if let Some(e) = Easing::parse(token) {
+                timing = e;
+                timing_set = true;
+                started = true;
+            } else if property.is_some() && (times > 0 || timing_set) {
+                flush(
+                    &mut transitions,
+                    &mut property,
+                    duration,
+                    delay,
+                    timing.clone(),
+                    started,
+                );
+                duration = Time(0.0, values::TimeUnit::Ms);
+                delay = Time(0.0, values::TimeUnit::Ms);
+                timing = Easing::Ease;
+                timing_set = false;
+                times = 0;
+                property = Some(token.to_string());
+                started = true;
+            } else {
+                property = Some(token.to_string());
+                started = true;
+            }
         }
-        transitions.push(parse_single_transition(part));
+        flush(
+            &mut transitions,
+            &mut property,
+            duration,
+            delay,
+            timing,
+            started,
+        );
     }
     transitions
 }
 
-fn parse_single_transition(s: &str) -> Transition {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    let mut prop = "all".to_string();
-    let mut duration = Time(0.0, values::TimeUnit::Ms);
-    let mut timing = Easing::Ease;
-    let mut delay = Time(0.0, values::TimeUnit::Ms);
-    let mut time_count = 0;
-
-    for part in parts {
-        if let Some(t) = Time::parse(part) {
-            if time_count == 0 {
-                duration = t;
-            } else {
-                delay = t;
+/// Split on whitespace at paren depth zero, keeping `cubic-bezier(…)` and
+/// `steps(…)` groups whole.
+fn split_ws_parens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
             }
-            time_count += 1;
-        } else if let Some(e) = Easing::parse(part) {
-            timing = e;
-        } else {
-            prop = part.to_string();
+            ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
         }
     }
-
-    Transition {
-        property: prop,
-        duration,
-        timing_function: timing,
-        delay,
+    if !cur.is_empty() {
+        out.push(cur);
     }
+    out
 }
 
 fn parse_animation(value: &DeclarationValue) -> Vec<Animation> {
@@ -3373,6 +3452,9 @@ fn color_to_string(color: Color) -> String {
         format!("rgba({}, {}, {}, {:.3})", color.r, color.g, color.b, color.a)
     }
 }
+
+// (kept byte-identical formatting with the parser's spaced-rgba output so
+// shadow/transition serialisations round-trip through every consumer)
 
 fn font_weight_to_string(weight: FontWeight) -> String {
     match weight {

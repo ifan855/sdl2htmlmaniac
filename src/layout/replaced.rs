@@ -220,6 +220,57 @@ pub(crate) fn replaced_content(
                 placeholder: false,
             })
         }
+        "textarea" => {
+            // Textarea: the placeholder attribute wins, else its content
+            // text. Intrinsic size comes from cols/rows (CSS still applies
+            // on top via replaced_dimensions).
+            let placeholder = html::get_attribute(element, "placeholder");
+            let is_placeholder = placeholder.is_some();
+            let text = placeholder.or_else(|| {
+                let t = html::text_content(element);
+                let t = t.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            });
+            let font_px = style.font_size.to_px(
+                ctx.root_font_size,
+                ctx.root_font_size,
+                ctx.viewport_width,
+                ctx.viewport_height,
+                0.0,
+            );
+            let cols: f32 = html::get_attribute(element, "cols")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(20.0);
+            let rows: f32 = html::get_attribute(element, "rows")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(2.0);
+            let intrinsic = attr_size(element).unwrap_or((
+                (cols * font_px * 0.55).max(40.0),
+                (rows * font_px * 1.2).max(20.0),
+            ));
+            Some(ReplacedContent {
+                intrinsic: Some(intrinsic),
+                image: None,
+                text,
+                placeholder: is_placeholder,
+            })
+        }
+        "progress" | "meter" => {
+            // The renderer paints the value bar inside the content box; the
+            // element just needs a control-sized footprint (author CSS
+            // width/height still win in replaced_dimensions).
+            let intrinsic = attr_size(element).unwrap_or((160.0, 16.0));
+            Some(ReplacedContent {
+                intrinsic: Some(intrinsic),
+                image: None,
+                text: None,
+                placeholder: false,
+            })
+        }
         // <select> shows its selected (or first) option as text.
         "select" => {
             let label = html::children(element)

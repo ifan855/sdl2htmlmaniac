@@ -230,7 +230,7 @@ struct VideoEntry {
 pub(crate) struct GpuCache {
     images: StdHashMap<ImageKey, OwnedTexture>,
     masks: StdHashMap<MaskKey, OwnedTexture>,
-    gradients: StdHashMap<(String, u32, u32), OwnedTexture>,
+    gradients: StdHashMap<(String, u32, u32, [i32; 4]), OwnedTexture>,
     shadows: StdHashMap<ShadowKey, OwnedTexture>,
     /// Padding margin for each baked shadow texture.
     shadow_margins: StdHashMap<ShadowKey, i32>,
@@ -243,6 +243,9 @@ pub(crate) struct GpuCache {
     /// Set when this frame painted content that animates every frame (video,
     /// marquee). Effect captures containing such content are not cached.
     animated: bool,
+    /// Scratch render target for CPU `mix-blend-mode` readback (created
+    /// lazily at the blended element's size).
+    blend_scratch: Option<OwnedTexture>,
 }
 
 impl Default for GpuCache {
@@ -264,6 +267,7 @@ impl GpuCache {
             videos: StdHashMap::new(),
             epoch: 0,
             animated: false,
+            blend_scratch: None,
         }
     }
 
@@ -460,6 +464,62 @@ fn sticky_shift(layout_box: &LayoutBox, ctx: &LayoutContext, scroll_y: f32) -> f
 }
 
 /// Paint one layout box and its children (including text runs and markers).
+/// Extra pixels around the border box an offscreen composite needs so
+/// shadows and blur edges are not clipped at the box boundary (a transformed
+/// hover card's glow used to guillotine exactly at the card edge).
+fn offscreen_margin(style: &crate::css::ComputedStyle) -> i32 {
+    let mut m = 0.0f32;
+    if let Some(shadow) = &style.box_shadow {
+        for layer in parse_shadow_list(shadow) {
+            if layer.inset {
+                continue;
+            }
+            let reach = layer.blur * 1.5
+                + layer.spread.max(0.0)
+                + layer.dx.abs().max(layer.dy.abs());
+            m = m.max(reach);
+        }
+    }
+    for f in parse_filter_functions(&style.filter) {
+        if f.name == "blur" {
+            if let Some(r) = f.args.first() {
+                m = m.max(*r * 2.0);
+            }
+        }
+    }
+    m.ceil().clamp(0.0, 256.0) as i32
+}
+
+/// Multiply buffer alpha by rounded-corner coverage. The box sits at
+/// (margin, margin) inside the enlarged offscreen buffer. This is a safety
+/// net for processed composites (filter/clip/mask): when the box already
+/// painted rounded, outside pixels are already transparent.
+fn apply_corner_alpha(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    margin: i32,
+    box_w: u32,
+    box_h: u32,
+    radii: [f32; 4],
+) {
+    if !any_positive(radii) {
+        return;
+    }
+    let rect = SdlRect::new(margin, margin, box_w, box_h);
+    for y in 0..height {
+        for x in 0..width {
+            let a = corner_alpha(x as i32, y as i32, rect, radii);
+            if a < 1.0 {
+                let idx = (y * width + x) * 4 + 3;
+                if idx < buffer.len() {
+                    buffer[idx] = (buffer[idx] as f32 * a) as u8;
+                }
+            }
+        }
+    }
+}
+
 fn render_box(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
@@ -508,8 +568,11 @@ fn render_box(
     if has_transform || opacity < 0.999 || has_effects || has_blend {
         if canvas.render_target_supported() {
             let rect = layout_box.rect;
-            let w = rect.width().ceil().max(1.0) as u32;
-            let h = rect.height().ceil().max(1.0) as u32;
+            let margin = offscreen_margin(style);
+            let box_w = rect.width().ceil().max(1.0) as u32;
+            let box_h = rect.height().ceil().max(1.0) as u32;
+            let w = box_w + 2 * margin as u32;
+            let h = box_h + 2 * margin as u32;
             // Cached composite of a filter/clip-path/mask: while the element,
             // its size, its effects and the document epoch are unchanged, the
             // expensive capture + CPU filter + re-upload is skipped and the
@@ -524,16 +587,21 @@ fn render_box(
                 epoch: gpu.epoch,
             });
             if let Some(key) = effect_key.as_ref() {
-                if let Some(entry) = gpu.effects.get_mut(key) {
+                if gpu.effects.contains_key(key) {
+                    // Temporarily take the texture out so the blit can use
+                    // the cache's blend scratch without a borrow clash.
+                    let mut entry = gpu.effects.remove(key).expect("cache hit checked");
                     blit_effect_texture(
-                        canvas, &mut entry.0, layout_box, ctx, ox, oy, opacity, has_blend,
+                        canvas, textures, gpu, &mut entry.0, layout_box, ctx, ox, oy,
+                        opacity, has_blend,
                     );
+                    gpu.effects.insert(key.clone(), entry);
                     return;
                 }
             }
             if let Ok(mut target) = textures.create_texture_target(PixelFormatEnum::ARGB8888, w, h) {
-                let local_ox = -rect.origin.x;
-                let local_oy = -rect.origin.y;
+                let local_ox = -rect.origin.x + margin as f32;
+                let local_oy = -rect.origin.y + margin as f32;
                 let mut captured: Option<Vec<u8>> = None;
                 let volatile = std::cell::Cell::new(false);
                 let target_result = canvas.with_texture_canvas(&mut target, |tc| {
@@ -562,12 +630,32 @@ fn render_box(
                     if let Some(mut buffer) = captured {
                         let (bw, bh) = (w as usize, h as usize);
                         apply_filter_buffer(&mut buffer, bw, bh, &style.filter);
-                        apply_clip_path_mask(&mut buffer, bw, bh, &style.clip_path);
-                        apply_mask_image(&mut buffer, bw, bh, &style.mask_image, layout_box, ctx);
+                        apply_clip_path_mask(&mut buffer, bw, bh, &style.clip_path, margin as f32);
+                        apply_mask_image(
+                            &mut buffer,
+                            bw,
+                            bh,
+                            &style.mask_image,
+                            layout_box,
+                            ctx,
+                            margin,
+                        );
+                        let radii = border_radii(
+                            style,
+                            layout_box.font_px(ctx),
+                            ctx,
+                            rect.width(),
+                            rect.height(),
+                        );
+                        apply_corner_alpha(&mut buffer, bw, bh, margin, box_w, box_h, radii);
                         if let Ok(mut processed) =
                             textures.create_texture_static(PixelFormatEnum::ABGR8888, w, h)
                         {
                             if processed.update(None, &buffer, bw * 4).is_ok() {
+                                blit_effect_texture(
+                                    canvas, textures, gpu, &mut processed, layout_box, ctx,
+                                    ox, oy, opacity, has_blend,
+                                );
                                 if let Some(key) = effect_key.as_ref() {
                                     if !volatile.get() {
                                         // Cache the composite; a later frame with
@@ -577,40 +665,50 @@ fn render_box(
                                             key.clone(),
                                             OwnedTexture::from_texture(processed),
                                         );
-                                        if let Some(entry) = gpu.effects.get_mut(key) {
-                                            blit_effect_texture(
-                                                canvas, &mut entry.0, layout_box, ctx, ox, oy,
-                                                opacity, has_blend,
-                                            );
-                                            return;
-                                        }
-                                    } else {
-                                        // Volatile subtree (video/marquee): blit
-                                        // the freshly processed texture.
-                                        blit_effect_texture(
-                                            canvas, &mut processed, layout_box, ctx, ox, oy,
-                                            opacity, has_blend,
-                                        );
-                                        return;
                                     }
                                 }
+                                return;
                             }
                         }
                     }
                     let (tx, ty, sx, sy, angle) = decompose_transform(style, ctx, layout_box);
                     let dest_w = (w as f32 * sx).max(1.0) as i32;
                     let dest_h = (h as f32 * sy).max(1.0) as i32;
-                    let cx_offset = ((w as f32 * (sx - 1.0)) / 2.0) as i32;
-                    let cy_offset = ((h as f32 * (sy - 1.0)) / 2.0) as i32;
+                    let cx_offset = ((box_w as f32 * (sx - 1.0)) / 2.0) as i32;
+                    let cy_offset = ((box_h as f32 * (sy - 1.0)) / 2.0) as i32;
                     let dest = SdlRect::new(
-                        (rect.origin.x + ox + tx) as i32 - cx_offset,
-                        (rect.origin.y + oy + ty) as i32 - cy_offset,
+                        (rect.origin.x + ox + tx) as i32 - cx_offset - (margin as f32 * sx) as i32,
+                        (rect.origin.y + oy + ty) as i32 - cy_offset - (margin as f32 * sy) as i32,
                         dest_w as u32,
                         dest_h as u32,
                     );
-                    target.set_blend_mode(blend_mode_for(&style.mix_blend_mode));
+                    if has_blend
+                        && sx == 1.0
+                        && sy == 1.0
+                        && angle == 0.0
+                        && cpu_blend_texture(
+                            canvas,
+                            textures,
+                            gpu,
+                            &target,
+                            dest,
+                            &style.mix_blend_mode,
+                            opacity,
+                        )
+                    {
+                        return;
+                    }
+                    target.set_blend_mode(if has_blend {
+                        blend_mode_for(&style.mix_blend_mode)
+                    } else {
+                        BlendMode::Blend
+                    });
                     if opacity < 0.999 {
-                        target.set_alpha_mod((opacity * 255.0).clamp(0.0, 255.0) as u8);
+                        let _ = target.set_alpha_mod(
+                            (opacity * 255.0).clamp(0.0, 255.0) as u8,
+                        );
+                    } else {
+                        let _ = target.set_alpha_mod(255);
                     }
                     let _ = canvas.copy_ex(
                         &target, None, dest, angle, None, false, false,
@@ -631,6 +729,8 @@ fn render_box(
 #[allow(clippy::too_many_arguments)]
 fn blit_effect_texture(
     canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
     texture: &mut Texture<'_>,
     layout_box: &LayoutBox,
     ctx: &LayoutContext,
@@ -641,19 +741,30 @@ fn blit_effect_texture(
 ) {
     let style = &layout_box.style;
     let rect = layout_box.rect;
-    let (w, h) = (rect.width().ceil().max(1.0) as u32, rect.height().ceil().max(1.0) as u32);
+    let margin = offscreen_margin(style);
+    let box_w = rect.width().ceil().max(1.0);
+    let box_h = rect.height().ceil().max(1.0);
+    let query = texture.query();
+    let (w, h) = (query.width, query.height);
     let (tx, ty, sx, sy, angle) = decompose_transform(style, ctx, layout_box);
     let dest_w = (w as f32 * sx).max(1.0) as i32;
     let dest_h = (h as f32 * sy).max(1.0) as i32;
-    let cx_offset = ((w as f32 * (sx - 1.0)) / 2.0) as i32;
-    let cy_offset = ((h as f32 * (sy - 1.0)) / 2.0) as i32;
+    let cx_offset = ((box_w * (sx - 1.0)) / 2.0) as i32;
+    let cy_offset = ((box_h * (sy - 1.0)) / 2.0) as i32;
     let dest = SdlRect::new(
-        (rect.origin.x + ox + tx) as i32 - cx_offset,
-        (rect.origin.y + oy + ty) as i32 - cy_offset,
+        (rect.origin.x + ox + tx) as i32 - cx_offset - (margin as f32 * sx) as i32,
+        (rect.origin.y + oy + ty) as i32 - cy_offset - (margin as f32 * sy) as i32,
         dest_w as u32,
         dest_h as u32,
     );
-    let _ = has_blend;
+    if has_blend
+        && sx == 1.0
+        && sy == 1.0
+        && angle == 0.0
+        && cpu_blend_texture(canvas, textures, gpu, texture, dest, &style.mix_blend_mode, opacity)
+    {
+        return;
+    }
     texture.set_blend_mode(if has_blend {
         blend_mode_for(&style.mix_blend_mode)
     } else {
@@ -665,6 +776,237 @@ fn blit_effect_texture(
         let _ = texture.set_alpha_mod(255);
     }
     let _ = canvas.copy_ex(texture, None, dest, angle, None, false, false);
+}
+
+/// Composite `src` over the current canvas contents with a true CSS
+/// `mix-blend-mode` formula (per-pixel, on readback buffers) instead of the
+/// SDL blend-mode approximations (`screen` was an additive glow, `difference`
+/// a multiply, …). Only used for axis-aligned, unscaled blits fully inside
+/// the canvas; returns false when the caller should fall back to SDL modes.
+fn cpu_blend_texture(
+    canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
+    src: &Texture<'_>,
+    dest: SdlRect,
+    mode: &str,
+    opacity: f32,
+) -> bool {
+    let (sw, sh) = (dest.width(), dest.height());
+    if sw == 0 || sh == 0 {
+        return false;
+    }
+    let (cw, ch) = canvas.output_size();
+    if dest.x() < 0
+        || dest.y() < 0
+        || dest.x() + sw as i32 > cw as i32
+        || dest.y() + sh as i32 > ch as i32
+    {
+        return false;
+    }
+    // Src must be read back neutrally (no leftover mods/modes from earlier
+    // blits of the same cached texture).
+    src.set_blend_mode(BlendMode::None);
+    let _ = src.set_color_mod(255, 255, 255);
+    let _ = src.set_alpha_mod(255);
+
+    let needs_new = match &gpu.blend_scratch {
+        Some(entry) => {
+            let q = entry.0.query();
+            q.width != sw || q.height != sh
+        }
+        None => true,
+    };
+    if needs_new {
+        match textures.create_texture_target(PixelFormatEnum::ABGR8888, sw, sh) {
+            Ok(t) => gpu.blend_scratch = Some(OwnedTexture::from_texture(t)),
+            Err(_) => return false,
+        }
+    }
+    let mut src_pixels: Vec<u8> = Vec::new();
+    {
+        let scratch = &mut gpu.blend_scratch.as_mut().expect("scratch").0;
+        let copied = canvas.with_texture_canvas(scratch, |tc| {
+            tc.set_draw_color(SdlColor::RGBA(0, 0, 0, 0));
+            tc.clear();
+            tc.set_blend_mode(BlendMode::None);
+            let _ = tc.copy(src, None, None);
+            if let Ok(buf) = tc.read_pixels(None, PixelFormatEnum::ABGR8888) {
+                src_pixels = buf;
+            }
+        });
+        if copied.is_err() {
+            return false;
+        }
+    }
+    if src_pixels.len() < (sw * sh * 4) as usize {
+        return false;
+    }
+    let Ok(mut backdrop) = canvas.read_pixels(Some(dest), PixelFormatEnum::ABGR8888) else {
+        return false;
+    };
+    let mode_l = mode.trim().to_lowercase();
+    let nonseparable = matches!(
+        mode_l.as_str(),
+        "hue" | "saturation" | "color" | "luminosity"
+    );
+    let count = (sw * sh) as usize;
+    for i in 0..count {
+        let idx = i * 4;
+        if idx + 3 >= src_pixels.len() || idx + 3 >= backdrop.len() {
+            break;
+        }
+        // ABGR8888 byte order.
+        let sb = src_pixels[idx] as f32 / 255.0;
+        let sg = src_pixels[idx + 1] as f32 / 255.0;
+        let sr = src_pixels[idx + 2] as f32 / 255.0;
+        let sa = (src_pixels[idx + 3] as f32 / 255.0) * opacity;
+        if sa <= 0.0 {
+            continue;
+        }
+        let bb = backdrop[idx] as f32 / 255.0;
+        let bg = backdrop[idx + 1] as f32 / 255.0;
+        let br = backdrop[idx + 2] as f32 / 255.0;
+        let ba = backdrop[idx + 3] as f32 / 255.0;
+        let ao = sa + ba * (1.0 - sa);
+        if ao <= 0.0 {
+            continue;
+        }
+        let (bl_r, bl_g, bl_b) = if nonseparable {
+            blend_nonseparable(&mode_l, (br, bg, bb), (sr, sg, sb))
+        } else {
+            (
+                blend_channel(&mode_l, br, sr),
+                blend_channel(&mode_l, bg, sg),
+                blend_channel(&mode_l, bb, sb),
+            )
+        };
+        // CSS compositing: αo·Co = αs·((1−αb)·Cs + αb·B) + (1−αs)·αb·Cb.
+        let co = |cb: f32, cs: f32, b: f32| {
+            ((1.0 - sa) * cb * ba + sa * ((1.0 - ba) * cs + ba * b)) / ao
+        };
+        backdrop[idx] = clamp_u8(co(bb, sb, bl_b) * 255.0);
+        backdrop[idx + 1] = clamp_u8(co(bg, sg, bl_g) * 255.0);
+        backdrop[idx + 2] = clamp_u8(co(br, sr, bl_r) * 255.0);
+        backdrop[idx + 3] = clamp_u8(ao * 255.0);
+    }
+    let scratch = &mut gpu.blend_scratch.as_mut().expect("scratch").0;
+    scratch.set_blend_mode(BlendMode::None);
+    let _ = scratch.set_alpha_mod(255);
+    if scratch.update(None, &backdrop, sw as usize * 4).is_err() {
+        return false;
+    }
+    canvas.copy(scratch, None, dest).is_ok()
+}
+
+/// Separable CSS blend functions, per channel (0..1 floats).
+fn blend_channel(mode: &str, cb: f32, cs: f32) -> f32 {
+    match mode {
+        "multiply" => cb * cs,
+        "screen" => 1.0 - (1.0 - cb) * (1.0 - cs),
+        "overlay" => {
+            if cb <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
+        }
+        "darken" => cb.min(cs),
+        "lighten" => cb.max(cs),
+        "color-dodge" => {
+            if cs >= 1.0 {
+                1.0
+            } else {
+                (cb / (1.0 - cs)).min(1.0)
+            }
+        }
+        "color-burn" => {
+            if cs <= 0.0 {
+                0.0
+            } else {
+                (1.0 - (1.0 - cb) / cs).max(0.0)
+            }
+        }
+        "hard-light" => {
+            if cs <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
+        }
+        "soft-light" => {
+            let d = |x: f32| {
+                if x <= 0.25 {
+                    ((16.0 * x - 12.0) * x + 4.0) * x
+                } else {
+                    x.sqrt()
+                }
+            };
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                cb + (2.0 * cs - 1.0) * (d(cb) - cb)
+            }
+        }
+        "difference" => (cb - cs).abs(),
+        "exclusion" => cb + cs - 2.0 * cb * cs,
+        _ => cs,
+    }
+}
+
+fn blend_lum(c: (f32, f32, f32)) -> f32 {
+    0.3 * c.0 + 0.59 * c.1 + 0.11 * c.2
+}
+
+fn blend_clip_color(c: (f32, f32, f32)) -> (f32, f32, f32) {
+    let l = blend_lum(c);
+    let mn = c.0.min(c.1).min(c.2);
+    let mx = c.0.max(c.1).max(c.2);
+    let fix = |v: f32| {
+        let mut v = v;
+        if mn < 0.0 && l > mn {
+            v = l + (v - l) * l / (l - mn);
+        }
+        if mx > 1.0 && mx > l {
+            v = l + (v - l) * (1.0 - l) / (mx - l);
+        }
+        v
+    };
+    (fix(c.0), fix(c.1), fix(c.2))
+}
+
+fn blend_set_lum(c: (f32, f32, f32), l: f32) -> (f32, f32, f32) {
+    let d = l - blend_lum(c);
+    blend_clip_color((c.0 + d, c.1 + d, c.2 + d))
+}
+
+fn blend_set_sat(c: (f32, f32, f32), s: f32) -> (f32, f32, f32) {
+    let arr = [c.0, c.1, c.2];
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&a, &b| arr[a].partial_cmp(&arr[b]).unwrap_or(std::cmp::Ordering::Equal));
+    let (mn, md, mx) = (arr[idx[0]], arr[idx[1]], arr[idx[2]]);
+    let md2 = if mx > mn { (md - mn) * s / (mx - mn) } else { 0.0 };
+    let mut out = [0.0f32; 3];
+    out[idx[0]] = 0.0;
+    out[idx[1]] = md2;
+    out[idx[2]] = s;
+    (out[0], out[1], out[2])
+}
+
+/// Non-separable CSS blend modes (hue / saturation / color / luminosity).
+fn blend_nonseparable(
+    mode: &str,
+    cb: (f32, f32, f32),
+    cs: (f32, f32, f32),
+) -> (f32, f32, f32) {
+    let sat = |c: (f32, f32, f32)| c.0.max(c.1).max(c.2) - c.0.min(c.1).min(c.2);
+    match mode {
+        "hue" => blend_set_lum(blend_set_sat(cs, sat(cb)), blend_lum(cb)),
+        "saturation" => blend_set_lum(blend_set_sat(cb, sat(cs)), blend_lum(cb)),
+        "color" => blend_set_lum(cs, blend_lum(cb)),
+        "luminosity" => blend_set_lum(cb, blend_lum(cs)),
+        _ => cs,
+    }
 }
 
 /// Paint the box without additional transform/opacity compositing.
@@ -915,13 +1257,30 @@ fn border_radii(
     width: f32,
     height: f32,
 ) -> [f32; 4] {
+    // Percentages resolve against the width (the horizontal radius
+    // component; this engine stores one radius per corner).
     let w = resolve_len(style.border_radius.top.clone(), font_px, ctx, width);
     let x = resolve_len(style.border_radius.right.clone(), font_px, ctx, width);
     let y = resolve_len(style.border_radius.bottom.clone(), font_px, ctx, width);
     let z = resolve_len(style.border_radius.left.clone(), font_px, ctx, width);
-    let r = [w.max(0.0), x.max(0.0), y.max(0.0), z.max(0.0)];
-    let max_r = (width.min(height) / 2.0).max(0.0);
-    r.map(|v| v.min(max_r))
+    let mut r = [w.max(0.0), x.max(0.0), y.max(0.0), z.max(0.0)];
+    // CSS Backgrounds 3 §5.5: when adjacent corner radii sums exceed the
+    // box dimensions, scale ALL radii down by the smallest factor that
+    // makes them fit (instead of clamping corners independently, which
+    // distorts unequal corners: TL=90px/TR=30px on a 100px box must become
+    // 75/25, not 50/30).
+    let mut f = 1.0f32;
+    let ratio = |sum: f32, len: f32| if sum > 0.0 { len / sum } else { 1.0 };
+    f = f.min(ratio(r[0] + r[1], width)); // TL + TR vs width
+    f = f.min(ratio(r[3] + r[2], width)); // BL + BR vs width
+    f = f.min(ratio(r[0] + r[3], height)); // TL + BL vs height
+    f = f.min(ratio(r[1] + r[2], height)); // TR + BR vs height
+    if f < 1.0 {
+        for v in &mut r {
+            *v *= f;
+        }
+    }
+    r
 }
 
 fn inset_radii(radii: [f32; 4], inset: f32) -> [f32; 4] {
@@ -1120,10 +1479,16 @@ fn paint_background_and_border(
         inner_radii
     };
 
-    if !radii_zero && uniform_solid {
+    if !radii_zero && (uniform_solid || !has_border) {
         // Rounded box: paint the border ring, then the padding box over it.
-        let border = apply_opacity(colors[0], opacity);
-        fill_rounded(canvas, textures, gpu, rect, radii, border.to_sdl2_color());
+        // The ring is only painted when a border is actually visible:
+        // borderless boxes (`border: 0`, the demo's gradient buttons) take
+        // this path too so their backgrounds round with the box instead of
+        // falling back to square per-side painting.
+        if has_border {
+            let border = apply_opacity(colors[0], opacity);
+            fill_rounded(canvas, textures, gpu, rect, radii, border.to_sdl2_color());
+        }
         if bg_color.a > 0.0 {
             fill_rounded(canvas, textures, gpu, inner, inner_radii, bg_color.to_sdl2_color());
         }
@@ -1132,13 +1497,18 @@ fn paint_background_and_border(
     }
 
     // Square corners, or per-side / dashed borders: background first, then
-    // each edge painted independently.
+    // each edge painted independently (inset by the corner radii so the
+    // edges never poke square through a rounded corner).
     if bg_color.a > 0.0 {
         fill_rounded(canvas, textures, gpu, bg_rect, bg_radii, bg_color.to_sdl2_color());
     }
     paint_background_image(canvas, textures, gpu, layout_box, ctx, inner, inner_radii, opacity);
     if has_border {
-        paint_border_sides(canvas, rect, widths, styles, colors, opacity);
+        if radii_zero {
+            paint_border_sides(canvas, rect, widths, styles, colors, opacity);
+        } else {
+            paint_border_sides_rounded(canvas, rect, widths, styles, colors, opacity, radii);
+        }
     }
 }
 
@@ -1184,6 +1554,201 @@ fn paint_border_sides(
         );
     }
     let _ = inner_w;
+}
+
+/// Border sides for a rounded box with non-uniform edges: straight segments
+/// stop short of the corners (inset by the corner radii) and the arcs are
+/// filled per-pixel in the band between the outer radius and the inner
+/// radius. The old square-cornered `paint_border_sides` poked straight
+/// through every rounded corner on dashed/per-side borders.
+#[allow(clippy::too_many_arguments)]
+fn paint_border_sides_rounded(
+    canvas: &mut Canvas<Window>,
+    rect: SdlRect,
+    widths: [f32; 4],
+    styles: [BorderStyle; 4],
+    colors: [Color; 4],
+    opacity: f32,
+    radii: [f32; 4],
+) {
+    let px = |v: f32| v.round().max(0.0) as i32;
+    let x = rect.x();
+    let y = rect.y();
+    let w = rect.width() as i32;
+    let h = rect.height() as i32;
+    let (top, right, bottom, left) = (px(widths[0]), px(widths[1]), px(widths[2]), px(widths[3]));
+    let [tl, tr, br, bl] = radii;
+    let (tl_i, tr_i, br_i, bl_i) = (
+        tl.round() as i32,
+        tr.round() as i32,
+        br.round() as i32,
+        bl.round() as i32,
+    );
+
+    // Straight segments between the corners.
+    if top > 0 && w - tl_i - tr_i > 0 {
+        draw_border_edge(
+            canvas,
+            x + tl_i,
+            y,
+            (w - tl_i - tr_i) as u32,
+            top as u32,
+            styles[0],
+            colors[0],
+            opacity,
+            true,
+        );
+    }
+    if bottom > 0 && w - bl_i - br_i > 0 {
+        draw_border_edge(
+            canvas,
+            x + bl_i,
+            y + h - bottom,
+            (w - bl_i - br_i) as u32,
+            bottom as u32,
+            styles[2],
+            colors[2],
+            opacity,
+            true,
+        );
+    }
+    if left > 0 && h - tl_i - bl_i > 0 {
+        draw_border_edge(
+            canvas,
+            x,
+            y + tl_i,
+            left as u32,
+            (h - tl_i - bl_i) as u32,
+            styles[3],
+            colors[3],
+            opacity,
+            false,
+        );
+    }
+    if right > 0 && h - tr_i - br_i > 0 {
+        draw_border_edge(
+            canvas,
+            x + w - right,
+            y + tr_i,
+            right as u32,
+            (h - tr_i - br_i) as u32,
+            styles[1],
+            colors[1],
+            opacity,
+            false,
+        );
+    }
+
+    // Corner arcs. (origin = corner square's top-left in canvas coords,
+    // centre = arc centre, bw = band width, hc/vc = horizontal/vertical
+    // side colours split by the 45° miter.)
+    #[allow(clippy::too_many_arguments)]
+    fn corner_arc(
+        canvas: &mut Canvas<Window>,
+        ox: i32,
+        oy: i32,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        bw: f32,
+        hc: Color,
+        vc: Color,
+        opacity: f32,
+    ) {
+        let ri = r.round() as i32;
+        if ri <= 0 || bw <= 0.0 {
+            return;
+        }
+        canvas.set_blend_mode(BlendMode::Blend);
+        let mut last: Option<SdlColor> = None;
+        for ly in 0..ri {
+            for lx in 0..ri {
+                let px_c = ox + lx;
+                let py_c = oy + ly;
+                let dx = px_c as f32 + 0.5 - cx;
+                let dy = py_c as f32 + 0.5 - cy;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d > r || d <= (r - bw).max(0.0) {
+                    continue;
+                }
+                let c = if dy.abs() < dx.abs() { hc } else { vc };
+                let sc = apply_opacity(c, opacity).to_sdl2_color();
+                if last != Some(sc) {
+                    canvas.set_draw_color(sc);
+                    last = Some(sc);
+                }
+                let _ = canvas.fill_rect(SdlRect::new(px_c, py_c, 1, 1));
+            }
+        }
+    }
+
+    // Only solid corners get arcs; dashed/dotted corners stay open (the
+    // straight segments already stop at the radius).
+    let solid = |s: BorderStyle| s == BorderStyle::Solid;
+    if tl_i > 0 && (solid(styles[0]) || solid(styles[3])) {
+        let hc = if solid(styles[0]) { colors[0] } else { colors[3] };
+        let vc = if solid(styles[3]) { colors[3] } else { colors[0] };
+        corner_arc(
+            canvas,
+            x,
+            y,
+            x as f32 + tl,
+            y as f32 + tl,
+            tl,
+            top.max(left) as f32,
+            hc,
+            vc,
+            opacity,
+        );
+    }
+    if tr_i > 0 && (solid(styles[0]) || solid(styles[1])) {
+        let hc = if solid(styles[0]) { colors[0] } else { colors[1] };
+        let vc = if solid(styles[1]) { colors[1] } else { colors[0] };
+        corner_arc(
+            canvas,
+            x + w - tr_i,
+            y,
+            x as f32 + w as f32 - tr,
+            y as f32 + tr,
+            tr,
+            top.max(right) as f32,
+            hc,
+            vc,
+            opacity,
+        );
+    }
+    if br_i > 0 && (solid(styles[2]) || solid(styles[1])) {
+        let hc = if solid(styles[2]) { colors[2] } else { colors[1] };
+        let vc = if solid(styles[1]) { colors[1] } else { colors[2] };
+        corner_arc(
+            canvas,
+            x + w - br_i,
+            y + h - br_i,
+            x as f32 + w as f32 - br,
+            y as f32 + h as f32 - br,
+            br,
+            bottom.max(right) as f32,
+            hc,
+            vc,
+            opacity,
+        );
+    }
+    if bl_i > 0 && (solid(styles[2]) || solid(styles[3])) {
+        let hc = if solid(styles[2]) { colors[2] } else { colors[3] };
+        let vc = if solid(styles[3]) { colors[3] } else { colors[2] };
+        corner_arc(
+            canvas,
+            x,
+            y + h - bl_i,
+            x as f32 + bl,
+            y as f32 + h as f32 - bl,
+            bl,
+            bottom.max(left) as f32,
+            hc,
+            vc,
+            opacity,
+        );
+    }
 }
 
 /// Lighten (`factor > 1`) or darken (`factor < 1`) a color.
@@ -1295,10 +1860,35 @@ fn paint_background_image(
     let base: std::rc::Rc<DecodedImage> = if value.contains("gradient(") {
         // Gradients are cached as textures: rasterising the stops for every
         // tile on every frame was pure CPU churn. A gradient's intrinsic
-        // size is the painting area, so one blit covers it.
-        let gkey = (value.to_string(), area.width().max(1), area.height().max(1));
+        // size is the painting area, so one blit covers it. The corner
+        // radii join the cache key (quantised to half pixels) and are
+        // baked into the texture's alpha, so a rounded gradient button
+        // does not paint square corners over its border/background.
+        let radii_q: [i32; 4] = radii.map(|r| (r * 2.0).round() as i32);
+        let gkey = (
+            value.to_string(),
+            area.width().max(1),
+            area.height().max(1),
+            radii_q,
+        );
         if gpu.gradients.get(&gkey).is_none() {
-            let img = render_gradient(value, gkey.1, gkey.2)?;
+            let mut img = render_gradient(value, gkey.1, gkey.2)?;
+            if any_positive(radii) {
+                let radii_f: [f32; 4] = radii_q.map(|q| q as f32 / 2.0);
+                let rect = SdlRect::new(0, 0, gkey.1, gkey.2);
+                let (iw, ih) = (gkey.1 as usize, gkey.2 as usize);
+                for yy in 0..ih {
+                    for xx in 0..iw {
+                        let a = corner_alpha(xx as i32, yy as i32, rect, radii_f);
+                        if a < 1.0 {
+                            let idx = (yy * iw + xx) * 4 + 3;
+                            if idx < img.rgba.len() {
+                                img.rgba[idx] = (img.rgba[idx] as f32 * a) as u8;
+                            }
+                        }
+                    }
+                }
+            }
             let surface = surface_from_image(&img);
             if let Ok(tex) = textures.create_texture_from_surface(&surface) {
                 gpu.gradients
@@ -1437,6 +2027,110 @@ fn background_position(
     (x, y)
 }
 
+/// One parsed `box-shadow` layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShadowLayer {
+    pub inset: bool,
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+}
+
+/// Split a shadow value into whitespace-separated tokens, keeping
+/// parenthesised groups (`rgba(108, 140, 255, 0.32)`) whole. The old
+/// `split_whitespace` parsing ate the colour's first token as the spread
+/// length, so every `rgba()` shadow rendered black.
+fn split_shadow_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_shadow_length(token: &str) -> Option<f32> {
+    let t = token.trim();
+    if let Some(v) = t.strip_suffix("rem") {
+        v.parse::<f32>().ok().map(|v| v * 16.0)
+    } else if let Some(v) = t.strip_suffix("em") {
+        v.parse::<f32>().ok().map(|v| v * 16.0)
+    } else if let Some(v) = t.strip_suffix("px") {
+        v.parse().ok()
+    } else if let Some(v) = t.strip_suffix('%') {
+        // Percentages are invalid in shadows; accept leniently as px.
+        v.parse().ok()
+    } else {
+        t.parse().ok()
+    }
+}
+
+/// Parse a full `box-shadow` value into layers (comma-separated at the top
+/// level, so `rgba()` commas never split a layer).
+pub(crate) fn parse_shadow_list(value: &str) -> Vec<ShadowLayer> {
+    crate::css::parser::split_top_level(value, ',')
+        .iter()
+        .filter_map(|layer| {
+            let tokens = split_shadow_tokens(layer);
+            if tokens.is_empty() {
+                return None;
+            }
+            let mut inset = false;
+            let mut lengths: Vec<f32> = Vec::new();
+            let mut color: Option<Color> = None;
+            for tok in &tokens {
+                if tok.eq_ignore_ascii_case("inset") {
+                    inset = true;
+                    continue;
+                }
+                if lengths.len() < 4 {
+                    if let Some(v) = parse_shadow_length(tok) {
+                        lengths.push(v);
+                        continue;
+                    }
+                }
+                if color.is_none() {
+                    if let Some(c) = Color::parse(tok) {
+                        color = Some(c);
+                    }
+                }
+            }
+            Some(ShadowLayer {
+                inset,
+                dx: lengths.get(0).copied().unwrap_or(0.0),
+                dy: lengths.get(1).copied().unwrap_or(0.0),
+                blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
+                spread: lengths.get(3).copied().unwrap_or(0.0),
+                // CSS defaults the shadow colour to currentColor; black is
+                // the closest context-free value (fully-specified shadows,
+                // the norm, always carry their colour).
+                color: color.unwrap_or(Color::rgba(0, 0, 0, 1.0)),
+            })
+        })
+        .collect()
+}
+
 /// One baked `box-shadow`: layered rounded rects composited on the CPU the
 /// first time this exact shadow is seen, then a single GPU blit forever
 /// after. `inset` shadows are drawn as rings inside the box.
@@ -1450,86 +2144,73 @@ fn draw_box_shadow(
     shadow: &str,
     opacity: f32,
 ) {
-    let mut parts = shadow.split_whitespace();
-    let inset = matches!(parts.clone().next(), Some("inset"));
-    if inset {
-        parts.next();
-    }
-    let num = |s: Option<&str>| s.and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
-    let off_x = num(parts.next()).unwrap_or(0.0);
-    let off_y = num(parts.next()).unwrap_or(0.0);
-    let blur = num(parts.next()).unwrap_or(0.0).max(0.0);
-    let mut spread = num(parts.next()).unwrap_or(0.0);
-    if inset {
-        // The demo authors inset rings with `0 0 0 2px` style values, where
-        // the blur slot actually carries the ring width; treat blur as
-        // spread for crisp rings (the classic look) and keep the soft
-        // layering for larger blurs.
-        if blur > 0.0 && off_x == 0.0 && off_y == 0.0 && spread == 0.0 {
-            spread = blur;
+    // CSS paints the FIRST shadow layer on top: iterate in reverse so
+    // later layers land underneath earlier ones.
+    for layer in parse_shadow_list(shadow).iter().rev() {
+        let mut spread = layer.spread;
+        // Authors often write `inset 0 0 2px` meaning a crisp 2px ring;
+        // per spec the third length is the blur, but the established demo
+        // look treats it as the ring width when offsets/spread are zero.
+        if layer.inset && layer.blur > 0.0 && layer.dx == 0.0 && layer.dy == 0.0 && spread == 0.0 {
+            spread = layer.blur;
         }
-    }
-    let color = parts.fold(String::new(), |mut acc, s| {
-        acc.push_str(s);
-        acc.push(' ');
-        acc
-    });
-    let color = Color::parse(color.trim()).unwrap_or(Color::rgba(0, 0, 0, 0.5));
-    let key = ShadowKey {
-        w: rect.width().max(1),
-        h: rect.height().max(1),
-        r: [
-            radii[0] as u32,
-            radii[1] as u32,
-            radii[2] as u32,
-            radii[3] as u32,
-        ],
-        dx: off_x as i32,
-        dy: off_y as i32,
-        blur: blur as i32,
-        spread: spread as i32,
-        rgba: [color.r, color.g, color.b, (color.a * 255.0) as u8],
-        inset,
-    };
-    if gpu.shadows.get(&key).is_none() {
-        let (surface, margin) = match bake_shadow_surface(&key) {
-            Some(v) => v,
-            None => return,
+        let color = layer.color;
+        let key = ShadowKey {
+            w: rect.width().max(1),
+            h: rect.height().max(1),
+            r: [
+                radii[0] as u32,
+                radii[1] as u32,
+                radii[2] as u32,
+                radii[3] as u32,
+            ],
+            dx: layer.dx as i32,
+            dy: layer.dy as i32,
+            blur: layer.blur as i32,
+            spread: spread as i32,
+            rgba: [color.r, color.g, color.b, (color.a * 255.0) as u8],
+            inset: layer.inset,
         };
-        if let Ok(tex) = textures.create_texture_from_surface(&surface) {
-            gpu.shadows.insert(key.clone(), OwnedTexture::from_texture(tex));
-            gpu.shadow_margins.insert(key.clone(), margin);
-        } else {
-            return;
+        if gpu.shadows.get(&key).is_none() {
+            let (surface, margin) = match bake_shadow_surface(&key) {
+                Some(v) => v,
+                None => continue,
+            };
+            if let Ok(tex) = textures.create_texture_from_surface(&surface) {
+                gpu.shadows.insert(key.clone(), OwnedTexture::from_texture(tex));
+                gpu.shadow_margins.insert(key.clone(), margin);
+            } else {
+                continue;
+            }
         }
+        let margin = match gpu.shadow_margins.get(&key) {
+            Some(m) => *m,
+            None => continue,
+        };
+        let Some(entry) = gpu.shadows.get_mut(&key) else {
+            continue;
+        };
+        let texture = &mut entry.0;
+        texture.set_blend_mode(BlendMode::Blend);
+        let _ = texture.set_alpha_mod((opacity.clamp(0.0, 1.0) * 255.0) as u8);
+        let dest = if layer.inset {
+            SdlRect::new(
+                rect.x(),
+                rect.y(),
+                rect.width().max(1),
+                rect.height().max(1),
+            )
+        } else {
+            SdlRect::new(
+                rect.x() + key.dx - margin,
+                rect.y() + key.dy - margin,
+                (rect.width() as i32 + 2 * margin).max(1) as u32,
+                (rect.height() as i32 + 2 * margin).max(1) as u32,
+            )
+        };
+        let _ = canvas.copy(texture, None, dest);
+        texture.set_alpha_mod(255);
     }
-    let margin = match gpu.shadow_margins.get(&key) {
-        Some(m) => *m,
-        None => return,
-    };
-    let Some(entry) = gpu.shadows.get_mut(&key) else {
-        return;
-    };
-    let texture = &mut entry.0;
-    texture.set_blend_mode(BlendMode::Blend);
-    let _ = texture.set_alpha_mod((opacity.clamp(0.0, 1.0) * 255.0) as u8);
-    let dest = if inset {
-        SdlRect::new(
-            rect.x(),
-            rect.y(),
-            rect.width().max(1),
-            rect.height().max(1),
-        )
-    } else {
-        SdlRect::new(
-            rect.x() + key.dx - margin,
-            rect.y() + key.dy - margin,
-            (rect.width() as i32 + 2 * margin).max(1) as u32,
-            (rect.height() as i32 + 2 * margin).max(1) as u32,
-        )
-    };
-    let _ = canvas.copy(texture, None, dest);
-    texture.set_alpha_mod(255);
 }
 
 /// Bake one shadow's layered coverage into a surface. Returns the surface
@@ -1543,7 +2224,7 @@ fn bake_shadow_surface(key: &ShadowKey) -> Option<(Surface<'static>, i32)> {
     );
     let blur = key.blur.max(0) as f32;
     let spread = key.spread.max(0) as f32;
-    let steps = ((blur.max(spread) / 3.0).ceil() as i32).clamp(1, 12) as f32;
+    let steps = ((blur.max(spread) / 2.0).ceil() as i32).clamp(1, 20) as f32;
     let margin = (blur.max(0.0) + spread.max(0.0) + key.dx.abs() as f32 + key.dy.abs() as f32
         + 4.0) as i32;
     let w = key.w as usize + 2 * margin as usize;
@@ -1555,7 +2236,9 @@ fn bake_shadow_surface(key: &ShadowKey) -> Option<(Surface<'static>, i32)> {
         key.r[2] as f32,
         key.r[3] as f32,
     ];
-    let layer_alpha = a * (0.65 / steps);
+    // Peak coverage at the box edge sums to the shadow's own alpha (like a
+    // browser's gaussian); the old 0.65 factor washed every glow out.
+    let layer_alpha = a / steps;
     if key.inset {
         // Inset: layered rings between the box edge and an inner edge.
         for i in (0..steps as i32).rev() {
@@ -2119,13 +2802,17 @@ fn draw_text_run_blur(
     let ink_color = style.color;
     let sdl_color = apply_opacity(style.color, opacity).to_sdl2_color();
     let alpha_mod = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-    // When the line box is taller than the glyphs (e.g. `line-height: 1.7`),
-    // centre the single line in it instead of hugging the top edge.
-    let line_shaped = box_height > font_size_px && box_height <= font_size_px * 3.0;
-    let half_leading = if lines.len() == 1 && line_shaped {
+    // Leading compensation. Anonymous line boxes sit with their em box
+    // (declared line-height incl. half-leading) at the box top, so centring
+    // the ink in the box height reproduces the layout baseline for ANY
+    // declared line-height — including the `line-height: 84px` centring
+    // trick, which the old `<= 3em` cap excluded (labels hugged the top).
+    // Block-owned text leads with the declared line-height instead of the
+    // whole content height.
+    let half_leading = if lines.len() == 1 && preserve_spaces {
         ((box_height - ink_height) / 2.0).max(0.0)
     } else {
-        0.0
+        ((line_height - ink_height) / 2.0).max(0.0)
     };
     for (i, line) in lines.iter().enumerate() {
         if line.is_empty() {
@@ -2191,12 +2878,14 @@ fn parse_text_shadow(layer: &str) -> (f32, f32, f32, Color) {
     let mut blur = 0.0;
     let mut color = Color::rgba(0, 0, 0, 0.35);
     let mut lengths = 0;
-    for token in layer.split_whitespace() {
-        if let Some(c) = Color::parse(token) {
+    // Paren-aware tokens: `rgba(255, 0, 128, 0.6)` must stay one token or
+    // the colour never parses and the glow falls back to translucent black.
+    for token in split_shadow_tokens(layer) {
+        if let Some(c) = Color::parse(&token) {
             color = c;
             continue;
         }
-        if let Some(length) = Length::parse(token) {
+        if let Some(length) = Length::parse(&token) {
             let px = match length {
                 Length::Px(v) => v,
                 Length::Em(v) => v * 16.0,
@@ -2964,18 +3653,35 @@ fn shape_contains(shape: &ClipShape, x: f32, y: f32, width: f32, height: f32) ->
 }
 
 /// Zero the alpha of pixels outside a `clip-path`.
-fn apply_clip_path_mask(buffer: &mut [u8], width: usize, height: usize, clip_path: &str) {
+fn apply_clip_path_mask(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    clip_path: &str,
+    margin: f32,
+) {
     if clip_path.trim().is_empty() {
         return;
     }
-    let (w, h) = (width as f32, height as f32);
+    // Buffer coordinates are offset by the offscreen margin; the clip shape
+    // is defined against the border box at (margin, margin).
+    let (w, h) = (
+        (width as f32 - 2.0 * margin).max(0.0),
+        (height as f32 - 2.0 * margin).max(0.0),
+    );
     let shape = parse_clip_shape(clip_path, w, h);
     if matches!(shape, ClipShape::None) {
         return;
     }
     for y in 0..height {
         for x in 0..width {
-            let inside = shape_contains(&shape, x as f32 + 0.5, y as f32 + 0.5, w, h);
+            let lx = x as f32 + 0.5 - margin;
+            let ly = y as f32 + 0.5 - margin;
+            let inside = lx >= 0.0
+                && ly >= 0.0
+                && lx < w
+                && ly < h
+                && shape_contains(&shape, lx, ly, w, h);
             if !inside {
                 let idx = (y * width + x) * 4;
                 buffer[idx + 3] = 0;
@@ -2985,6 +3691,7 @@ fn apply_clip_path_mask(buffer: &mut [u8], width: usize, height: usize, clip_pat
 }
 
 /// Multiply the alpha channel by a `mask-image` (raster mask only).
+#[allow(clippy::too_many_arguments)]
 fn apply_mask_image(
     buffer: &mut [u8],
     width: usize,
@@ -2992,6 +3699,7 @@ fn apply_mask_image(
     mask: &str,
     layout_box: &LayoutBox,
     ctx: &LayoutContext,
+    margin: i32,
 ) {
     if mask.trim().is_empty() || width == 0 || height == 0 {
         return;
@@ -3008,13 +3716,24 @@ fn apply_mask_image(
     }
     let _ = layout_box;
     let image_stride = image.width as usize * 4;
-    let sx = mw / width as f32;
-    let sy = mh / height as f32;
+    let inner_w = (width as i32 - 2 * margin).max(0) as usize;
+    let inner_h = (height as i32 - 2 * margin).max(0) as usize;
+    if inner_w == 0 || inner_h == 0 {
+        return;
+    }
+    let sx = mw / inner_w as f32;
+    let sy = mh / inner_h as f32;
+    let (mx0, my0) = (margin.max(0) as usize, margin.max(0) as usize);
     for y in 0..height {
         for x in 0..width {
-            let mx = ((x as f32 * sx) as usize).min(image.width.saturating_sub(1) as usize);
-            let my = ((y as f32 * sy) as usize).min(image.height.saturating_sub(1) as usize);
-            let mask_alpha = image.rgba[my * image_stride + mx * 4 + 3] as f32 / 255.0;
+            let mut mask_alpha = 0.0f32;
+            if x >= mx0 && y >= my0 && x < mx0 + inner_w && y < my0 + inner_h {
+                let mx = (((x - mx0) as f32 * sx) as usize)
+                    .min(image.width.saturating_sub(1) as usize);
+                let my = (((y - my0) as f32 * sy) as usize)
+                    .min(image.height.saturating_sub(1) as usize);
+                mask_alpha = image.rgba[my * image_stride + mx * 4 + 3] as f32 / 255.0;
+            }
             let idx = (y * width + x) * 4;
             buffer[idx + 3] = clamp_u8(buffer[idx + 3] as f32 * mask_alpha);
         }
@@ -3060,13 +3779,42 @@ fn paint_backdrop_filter(
     let Ok(mut buffer) = canvas.read_pixels(Some(rect), PixelFormatEnum::ABGR8888) else {
         return;
     };
+    let backdrop = buffer.clone();
     apply_filter_buffer(
         &mut buffer,
         rect.width() as usize,
         rect.height() as usize,
         &layout_box.style.backdrop_filter,
     );
-    let _ = ctx;
+    // Mask the frosted result to the rounded border box. The texture is
+    // opaque (readback alpha 255), so corner pixels outside the shape must
+    // become the unfiltered backdrop again; blend filtered-over-original by
+    // the corner coverage `a`.
+    let radii = border_radii(
+        &layout_box.style,
+        layout_box.font_px(ctx),
+        ctx,
+        rect.width() as f32,
+        rect.height() as f32,
+    );
+    if any_positive(radii) {
+        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let a = corner_alpha(x as i32, y as i32, rect, radii);
+                if a < 1.0 {
+                    let idx = (y * w + x) * 4;
+                    if idx + 3 < buffer.len() && idx + 3 < backdrop.len() {
+                        for c in 0..4 {
+                            let orig = backdrop[idx + c] as f32;
+                            let filt = buffer[idx + c] as f32;
+                            buffer[idx + c] = clamp_u8(orig + a * (filt - orig));
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Ok(mut texture) =
         textures.create_texture_static(PixelFormatEnum::ABGR8888, rect.width(), rect.height())
     {
@@ -3182,6 +3930,35 @@ fn draw_column_rules(
     let font_px = layout_box.font_px(ctx);
     let content = layout_box.content_rect(ctx);
     let Some(multicol) = crate::layout::multicol_columns(style, content, ctx, font_px) else {
+        return;
+    };
+    let width = match &style.column_rule_width {
+        Length::Auto | Length::None => 1.0,
+        length => resolve_len(length.clone(), font_px, ctx, content.width()),
+    };
+    if width <= 0.0 {
+        return;
+    }
+    let color = Color::rgba(
+        style.column_rule_color.r,
+        style.column_rule_color.g,
+        style.column_rule_color.b,
+        style.column_rule_color.a * opacity,
+    );
+    canvas.set_draw_color(color.to_sdl2_color());
+    let top = content.origin.y + oy;
+    let height = content.height().max(0.0) as u32;
+    for i in 1..multicol.count {
+        let x = content.origin.x + ox + i as f32 * (multicol.width + multicol.gap) - multicol.gap / 2.0;
+        let _ = canvas.fill_rect(SdlRect::new(
+            (x - width / 2.0) as i32,
+            top as i32,
+            width.max(1.0) as u32,
+            height,
+        ));
+    }
+}
+layout::multicol_columns(style, content, ctx, font_px) else {
         return;
     };
     let width = match &style.column_rule_width {

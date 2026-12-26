@@ -8,17 +8,27 @@
     <!-- OpenGL ES 2.0 -->
     <uses-feature android:glEsVersion="0x00020000" android:required="true" />
 
+    <!-- Touchscreen support (optional: mouse/keyboard driven devices also OK) -->
+    <uses-feature
+        android:name="android.hardware.touchscreen"
+        android:required="false" />
+
     <application
         android:label="sdl2htmlmaniac"
         android:icon="@drawable/ic_launcher"
         android:allowBackup="true"
+        android:hardwareAccelerated="true"
         android:theme="@style/SDLTheme">
+        <!-- No android:screenOrientation lock: the activity handles rotation
+             via the configChanges below and SDL window resize events, so the
+             UI works in both portrait and landscape (the old sensorLandscape
+             lock forced a squashed always-landscape layout). -->
         <activity
             android:name="org.libsdl.app.SDLActivity"
             android:label="sdl2htmlmaniac"
-            android:configChanges="layoutDirection|locale|screenSize|orientation|keyboard|keyboardHidden|navigation"
+            android:alwaysRetainTaskState="true"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:launchMode="singleInstance"
-            android:screenOrientation="sensorLandscape"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

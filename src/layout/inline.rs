@@ -159,7 +159,7 @@ pub(crate) fn layout_inline_flow(
     place_pseudo(element, "after", &mut flow);
     flush_line(&mut flow);
     match multicol {
-        Some(m) => super::columnize(flow.boxes, content_rect, flow.y, &m),
+        Some(m) => super::columnize(flow.boxes, content_rect, flow.y, &m, ctx),
         None => (flow.boxes, flow.y),
     }
 }
@@ -626,6 +626,16 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
     let parent_font_px = parent_font_px(flow.parent_style, flow.ctx, flow.content_rect.width());
     let opts = text_options(flow.parent_style, parent_font_px, flow.content_rect.width(), flow.ctx);
     let pre = flow.parent_style.white_space.contains("pre");
+    // `white-space: nowrap` (e.g. the UA rule for <marquee>): lines never
+    // wrap — content overflows the line box and the container clips it.
+    let no_wrap = flow.parent_style.white_space.contains("nowrap");
+    let line_limit = |flow: &Flow| {
+        if no_wrap {
+            f32::INFINITY
+        } else {
+            flow.line_limit()
+        }
+    };
 
     for node in nodes {
         match &node.data {
@@ -652,10 +662,10 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                             flow.parent_style.overflow_wrap.as_str(),
                             "anywhere" | "break-word"
                         );
-                    if breakable && w > flow.line_limit() && !token.trim().is_empty() {
-                        for chunk in break_long_token(&token, &opts, flow.line_limit()) {
+                    if breakable && w > line_limit(flow) && !token.trim().is_empty() {
+                        for chunk in break_long_token(&token, &opts, line_limit(flow)) {
                             let chunk_width = font_sys::measure_line(&chunk, &opts);
-                            if flow.line_width + chunk_width > flow.line_limit()
+                            if flow.line_width + chunk_width > line_limit(flow)
                                 && !flow.line.is_empty()
                             {
                                 flush_line(flow);
@@ -668,7 +678,7 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                         }
                         continue;
                     }
-                    if flow.line_width + w > flow.line_limit() && !flow.line.is_empty() {
+                    if flow.line_width + w > line_limit(flow) && !flow.line.is_empty() {
                         // Drop trailing whitespace before wrapping.
                         if let Some(Piece::Text(t)) = flow.line.last_mut() {
                             let trimmed = t.trim_end().to_string();
@@ -922,14 +932,14 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                     PixelPoint::new(flow.content_rect.origin.x, flow.y),
                     PixelSize::new(0.0, 0.0),
                 );
-                let available = (flow.line_limit() - flow.line_width).max(1.0);
+                let available = (line_limit(flow) - flow.line_width).max(1.0);
                 let b = super::layout_element_box(
                     node, style.clone(), vars, rect, flow.ctx, flow.stylesheets,
                     flow.abspos_containing, index, true, Some(available),
                 );
                 let w = b.rect.width() + margin_l + margin_r;
                 let bh = b.rect.height();
-                if flow.line_width + w > flow.line_limit() && !flow.line.is_empty() {
+                if flow.line_width + w > line_limit(flow) && !flow.line.is_empty() {
                     flush_line(flow);
                 }
                 flow.line.push(Piece::Box(b));

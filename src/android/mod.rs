@@ -239,6 +239,17 @@ pub struct AndroidApp {
     layout: LayoutBox,
     events: EventSystem,
     transitions: AnimationEngine,
+    /// Touch :active overrides, transition interpolations and @keyframes
+    /// samples, merged (in that priority order) into `ctx.style_overrides`
+    /// by `rebuild_style_overrides`. AndroidApp has no paint-only hot-swap
+    /// path like the desktop App, so animated values reach the tree through
+    /// relayouts.
+    active_overrides: std::collections::HashMap<usize, std::collections::HashMap<String, String>>,
+    active_bases: std::collections::HashMap<(usize, String), String>,
+    transition_overrides: std::collections::HashMap<usize, std::collections::HashMap<String, String>>,
+    anim_overrides: std::collections::HashMap<usize, std::collections::HashMap<String, String>>,
+    keyframe_runs: Vec<(usize, crate::animation::RunningAnimation)>,
+    started_animations: std::collections::HashSet<(usize, String)>,
     touch_manager: TouchManager,
     scroll_y: f32,
     max_scroll_y: f32,
@@ -274,6 +285,12 @@ impl AndroidApp {
             layout,
             events: EventSystem::new(),
             transitions: AnimationEngine::new(),
+            active_overrides: std::collections::HashMap::new(),
+            active_bases: std::collections::HashMap::new(),
+            transition_overrides: std::collections::HashMap::new(),
+            anim_overrides: std::collections::HashMap::new(),
+            keyframe_runs: Vec::new(),
+            started_animations: std::collections::HashSet::new(),
             touch_manager: TouchManager::new(),
             scroll_y: 0.0,
             max_scroll_y: 0.0,
@@ -288,6 +305,7 @@ impl AndroidApp {
     pub fn relayout(&mut self) {
         self.ctx.frame_epoch += 1;
         self.layout = layout_document(&self.dom.document, &self.stylesheets, &self.ctx);
+        self.start_animations();
         let content_bottom = self.layout.rect.max_y();
         let max_child_bottom = max_bottom(&self.layout);
         let content_h = content_bottom.max(max_child_bottom);
@@ -383,21 +401,255 @@ impl AndroidApp {
     fn set_active_state(&mut self, element: &html::Handle, active: bool) {
         let ptr = Rc::as_ptr(element) as usize;
         if active {
-            // Apply :active pseudo-class styles
             let props = self.get_pseudo_declarations(element, "active");
-            if !props.is_empty() {
-                // Store as an override
-                self.ctx
-                    .style_overrides
-                    .entry(ptr)
-                    .or_default()
-                    .extend(props.into_iter().map(|(k, v)| (k, v)));
+            if props.is_empty() {
+                return;
+            }
+            // Capture pre-:active base values and line up transitions
+            // BEFORE the overrides are installed (the next relayout would
+            // bake them into the tree, losing the bases). A base already
+            // captured by an earlier touch in the same press cycle is kept
+            // (re-capture would read a mid-transition tree value).
+            let mut to_start: Vec<(String, String, String)> = Vec::new();
+            if let Some(b) = find_box_by_element(&self.layout, element) {
+                for (prop, new_val) in &props {
+                    if let Some(base) = css::style_property_value(&b.style, prop) {
+                        self.active_bases
+                            .entry((ptr, prop.clone()))
+                            .or_insert_with(|| base.clone());
+                        if &base != new_val
+                            && b.style
+                                .transitions
+                                .iter()
+                                .any(|t| t.property == *prop || t.property == "all")
+                        {
+                            to_start.push((prop.clone(), base, new_val.clone()));
+                        }
+                    }
+                }
+            }
+            for (prop, from, to) in to_start {
+                if let Some(b) = find_box_by_element(&self.layout, element) {
+                    if let Some(tr) = b
+                        .style
+                        .transitions
+                        .iter()
+                        .find(|t| t.property == prop || t.property == "all")
+                        .cloned()
+                    {
+                        let key = ptr.to_string();
+                        self.transitions
+                            .start_transition_on(&key, &prop, &tr, from, to);
+                    }
+                }
+            }
+            self.active_overrides.insert(ptr, props.into_iter().collect());
+            if self.rebuild_style_overrides() {
+                self.dirty = true;
             }
         } else {
-            // Remove :active overrides
-            if let Some(overrides) = self.ctx.style_overrides.get_mut(&ptr) {
-                overrides.retain(|(k, _)| !is_active_property(k));
+            let old_props: Vec<(String, String)> = self
+                .active_overrides
+                .get(&ptr)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            self.active_overrides.remove(&ptr);
+            // Reverse transitions back to the captured bases, starting from
+            // what is on screen (the running interpolation when the finger
+            // lifts mid-transition).
+            let mut to_start: Vec<(String, String, String)> = Vec::new();
+            for (prop, old_val) in &old_props {
+                if let Some(base) = self.active_bases.get(&(ptr, prop.clone())).cloned() {
+                    let start = self
+                        .transition_overrides
+                        .get(&ptr)
+                        .and_then(|m| m.get(prop))
+                        .cloned()
+                        .unwrap_or_else(|| old_val.clone());
+                    if start != base {
+                        to_start.push((prop.clone(), start, base));
+                    }
+                }
             }
+            for (prop, from, to) in to_start {
+                if let Some(b) = find_box_by_element(&self.layout, element) {
+                    if let Some(tr) = b
+                        .style
+                        .transitions
+                        .iter()
+                        .find(|t| t.property == prop || t.property == "all")
+                        .cloned()
+                    {
+                        let key = ptr.to_string();
+                        self.transitions
+                            .start_transition_on(&key, &prop, &tr, from, to);
+                    }
+                }
+            }
+            if self.rebuild_style_overrides() {
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Merge the touch/transition/keyframe override sources into
+    /// `ctx.style_overrides` (later sources win per property). Returns
+    /// whether the merged map changed.
+    fn rebuild_style_overrides(&mut self) -> bool {
+        let mut combined: std::collections::HashMap<usize, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        for source in [
+            &self.active_overrides,
+            &self.transition_overrides,
+            &self.anim_overrides,
+        ] {
+            for (ptr, props) in source.iter() {
+                let entry = combined.entry(*ptr).or_default();
+                for (k, v) in props {
+                    if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) {
+                        existing.1 = v.clone();
+                    } else {
+                        entry.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+        }
+        if combined == self.ctx.style_overrides {
+            return false;
+        }
+        self.ctx.style_overrides = combined;
+        true
+    }
+
+    /// Start @keyframes animations for elements that newly match, mirroring
+    /// the desktop App (runs persist across relayouts via `started_animations`).
+    fn start_animations(&mut self) {
+        fn collect<'a>(
+            b: &'a LayoutBox,
+            keyframes: &std::collections::HashMap<String, Vec<Keyframe>>,
+            out: &mut Vec<(html::Handle, &'a css::Animation)>,
+        ) {
+            for animation in &b.style.animations {
+                if keyframes.contains_key(&animation.name) {
+                    out.push((b.element.clone(), animation));
+                }
+            }
+            for child in &b.children {
+                collect(child, keyframes, out);
+            }
+        }
+
+        let mut to_start: Vec<(html::Handle, &css::Animation)> = Vec::new();
+        collect(&self.layout, &self.keyframes, &mut to_start);
+
+        for (element, animation) in to_start {
+            let ptr = Rc::as_ptr(&element) as usize;
+            let key = (ptr, animation.name.clone());
+            if self.started_animations.contains(&key) {
+                continue;
+            }
+            let Some(frames_src) = self.keyframes.get(&animation.name) else {
+                continue;
+            };
+            let mut frames: Vec<(f32, std::collections::HashMap<String, String>)> = Vec::new();
+            for kf in frames_src {
+                let progress = parser::keyframe_progress(&kf.selector);
+                let mut props = std::collections::HashMap::new();
+                for decl in &kf.declarations {
+                    props.insert(
+                        decl.property.clone(),
+                        css::declaration_to_string(&decl.value),
+                    );
+                }
+                frames.push((progress, props));
+            }
+            if frames.is_empty() {
+                continue;
+            }
+            let run = crate::animation::start_animation(
+                Duration::from_millis(animation.duration.to_ms().max(0.0) as u64),
+                Duration::from_millis(animation.delay.to_ms().max(0.0) as u64),
+                animation.iteration_count,
+                animation.direction,
+                animation.fill_mode,
+                animation.timing_function.clone(),
+                frames,
+            );
+            self.started_animations.insert(key);
+            self.keyframe_runs.push((ptr, run));
+        }
+    }
+
+    /// Advance @keyframes animations and transitions; merge the results
+    /// into `ctx.style_overrides` and schedule a relayout when they moved.
+    /// (No paint-only hot-swap path here like desktop, so animated values
+    /// bake in through relayout — correct, if less frugal.)
+    fn tick_animations(&mut self) {
+        let now = Instant::now();
+        let mut changed = false;
+
+        // @keyframes samples
+        let mut anim_map: std::collections::HashMap<
+            usize,
+            std::collections::HashMap<String, String>,
+        > = std::collections::HashMap::new();
+        for (ptr, run) in &self.keyframe_runs {
+            if let Some(props) = crate::animation::sample_animation(run, now) {
+                if !props.is_empty() {
+                    anim_map.entry(*ptr).or_default().extend(props);
+                }
+            }
+        }
+        if anim_map != self.anim_overrides {
+            self.anim_overrides = anim_map;
+            changed = true;
+        }
+
+        // Transition interpolations
+        let updates = self.transitions.update();
+        for (key, value) in &updates {
+            if let Some((ptr_s, prop)) = key.rsplit_once(':') {
+                if let Ok(ptr) = ptr_s.parse::<usize>() {
+                    let entry = self.transition_overrides.entry(ptr).or_default();
+                    if entry.get(prop) != Some(value) {
+                        entry.insert(prop.to_string(), value.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Drop finished transitions; release their :active bases once the
+        // touch that started them is over.
+        let ended: Vec<(usize, String)> = self
+            .transition_overrides
+            .iter()
+            .flat_map(|(ptr, props)| props.keys().map(move |p| (*ptr, p.clone())))
+            .filter(|(ptr, prop)| {
+                !self
+                    .transitions
+                    .has_transition(&format!("{}:{}", ptr, prop))
+            })
+            .collect();
+        for (ptr, prop) in ended {
+            if let Some(props) = self.transition_overrides.get_mut(&ptr) {
+                props.remove(&prop);
+                if props.is_empty() {
+                    self.transition_overrides.remove(&ptr);
+                }
+            }
+            let still_active = self
+                .active_overrides
+                .get(&ptr)
+                .map(|m| m.contains_key(&prop))
+                .unwrap_or(false);
+            if !still_active {
+                self.active_bases.remove(&(ptr, prop));
+            }
+            changed = true;
+        }
+
+        if changed && self.rebuild_style_overrides() {
+            self.dirty = true;
         }
     }
 
@@ -588,6 +840,7 @@ impl AndroidApp {
 
     pub fn tick(&mut self) {
         self.check_long_press();
+        self.tick_animations();
         // Update FPS counter
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_fps_update).as_secs_f64();
@@ -650,14 +903,6 @@ fn is_checkable(element: &html::Handle) -> bool {
         .unwrap_or_else(|| "text".to_string())
         .to_lowercase();
     input_type == "checkbox" || input_type == "radio"
-}
-
-fn is_active_property(prop: &str) -> bool {
-    // Properties commonly set in :active rules
-    matches!(
-        prop,
-        "background-color" | "color" | "opacity" | "transform" | "border-color"
-    )
 }
 
 fn max_bottom(layout: &LayoutBox) -> f32 {

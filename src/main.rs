@@ -688,9 +688,6 @@ impl App {
     /// [`css::is_geometry_property`] by the callers and lead to a relayout.
     fn update_style_overrides(&mut self) -> bool {
         let mut combined: HashMap<usize, Vec<(String, String)>> = HashMap::new();
-        for (ptr, props) in &self.anim_overrides {
-            combined.insert(*ptr, props.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-        }
         for (ptr, props) in &self.hover_overrides {
             let entry = combined.entry(*ptr).or_default();
             for (k, v) in props {
@@ -710,6 +707,14 @@ impl App {
             }
         }
         for (ptr, props) in &self.transition_overrides {
+            let entry = combined.entry(*ptr).or_default();
+            for (k, v) in props {
+                if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
+            }
+        }
+        // Keyframe animations outrank every other source (CSS Animations
+        // beat transitions and normal declarations), so they merge last.
+        for (ptr, props) in &self.anim_overrides {
             let entry = combined.entry(*ptr).or_default();
             for (k, v) in props {
                 if let Some(existing) = entry.iter_mut().find(|(ek, _)| ek == k) { existing.1 = v.clone(); } else { entry.push((k.clone(), v.clone())); }
@@ -756,16 +761,55 @@ impl App {
                     // Override gone (transition ended, :hover left, …):
                     // restore the base value on the paint path.
                     let key = (*ptr, prop.clone());
-                    if let Some(base) = self.override_bases.get(&key) {
+                    let base_value = self.override_bases.get(&key).cloned();
+                    if let Some(base) = base_value {
                         changed = true;
                         paint.entry(*ptr).or_default().push((prop.clone(), base.clone()));
+                        // Retain the base until the restore has actually
+                        // been applied: only drop it when the previously
+                        // applied paint value already IS the base (second
+                        // consecutive pass with the property gone). Dropping
+                        // it on the first pass lets a quick re-hover
+                        // recapture the "base" from a tree that still shows
+                        // the override — the paint apply may have been
+                        // deferred behind a relayout that tick — recording
+                        // the hover value as the base, after which the
+                        // element could never restore (stuck :hover lift).
+                        let already_restored =
+                            old_props.iter().any(|(p, v)| p == prop && v == &base);
+                        if already_restored {
+                            self.override_bases.remove(&key);
+                        }
                     }
-                    self.override_bases.remove(&key);
                 }
             }
         }
         self.paint_overrides = paint;
         changed
+    }
+
+    /// Value currently on screen for `(element, prop)`: a running
+    /// transition's interpolated value when one is active (the tree only
+    /// holds the last applied paint, which lags a frame behind and may
+    /// already be a stale override), else the laid-out tree value.
+    /// Transition start values must come from here so reversing mid-flight
+    /// continues from what the user sees instead of jumping to an end
+    /// state.
+    fn displayed_value(
+        &self,
+        ptr: usize,
+        prop: &str,
+        element: &html::Handle,
+    ) -> Option<String> {
+        if let Some(v) = self
+            .transition_overrides
+            .get(&ptr)
+            .and_then(|props| props.get(prop))
+        {
+            return Some(v.clone());
+        }
+        find_box_by_element(&self.layout, element)
+            .and_then(|b| css::style_property_value(&b.style, prop))
     }
 
     /// Current value of `prop` on the laid-out box for `ptr` (for base-value
@@ -887,11 +931,13 @@ impl App {
                     _ => return,
                 }
             } else {
-                // Start transitions from current computed values where applicable.
+                // Start transitions from the values currently on screen
+                // (a running transition's interpolation when re-activating
+                // mid-flight), where applicable.
                 let mut transitions_to_start: Vec<(String, String, String)> = Vec::new();
                 if let Some(lbox) = find_box_by_element(&self.layout, element) {
                     for (prop, new_val) in &props {
-                        if let Some(old_val) = css::style_property_value(&lbox.style, prop) {
+                        if let Some(old_val) = self.displayed_value(ptr, prop, element) {
                             if &old_val != new_val && lbox.style.transitions.iter().any(|t| t.property == *prop || t.property == "all") {
                                 transitions_to_start.push((prop.clone(), old_val, new_val.clone()));
                             }
@@ -904,7 +950,7 @@ impl App {
                 for (prop, old_val, new_val) in transitions_to_start {
                     if let Some(lbox) = find_box_by_element(&self.layout, element) {
                         if let Some(tr) = lbox.style.transitions.iter().find(|t| t.property == prop || t.property == "all").cloned() {
-                            self.transitions.start_transition(&ptr.to_string(), &tr, old_val, new_val);
+                            self.transitions.start_transition_on(&ptr.to_string(), &prop, &tr, old_val, new_val);
                         }
                     }
                 }
@@ -951,10 +997,15 @@ impl App {
                         geometry_changed = true;
                     }
                     if let Some((_, base_val)) = base_props.iter().find(|(p, _)| p == prop) {
-                        if base_val != old_val {
+                        // Reverse from what is on screen now, not the
+                        // override's end value.
+                        let start_val = self
+                            .displayed_value(ptr, prop, element)
+                            .unwrap_or_else(|| old_val.clone());
+                        if base_val != &start_val {
                             if let Some(lbox) = find_box_by_element(&self.layout, element) {
                                 if let Some(tr) = lbox.style.transitions.iter().find(|t| t.property == *prop || t.property == "all").cloned() {
-                                    self.transitions.start_transition(&ptr.to_string(), &tr, old_val.clone(), base_val.clone());
+                                    self.transitions.start_transition_on(&ptr.to_string(), prop, &tr, start_val, base_val.clone());
                                 }
                             }
                         }
@@ -1688,12 +1739,17 @@ impl App {
         }
 
         // Start reverse transitions back to the captured base values — no
-        // relayout needed to discover them.
+        // relayout needed to discover them. The start value is what is on
+        // screen right now (a mid-flight forward interpolation when the
+        // pointer leaves early), not the hover end value.
         for (ptr, element, prop, old_value) in removals {
             let Some(base_value) = self.override_bases.get(&(ptr, prop.clone())).cloned() else {
                 continue;
             };
-            if base_value == old_value {
+            let start_value = self
+                .displayed_value(ptr, &prop, &element)
+                .unwrap_or_else(|| old_value.clone());
+            if base_value == start_value {
                 continue;
             }
             if let Some(box_ref) = find_box_by_element(&self.layout, &element) {
@@ -1704,10 +1760,11 @@ impl App {
                     .find(|t| t.property == prop || t.property == "all")
                     .cloned()
                 {
-                    self.transitions.start_transition(
+                    self.transitions.start_transition_on(
                         &ptr.to_string(),
+                        &prop,
                         &transition,
-                        old_value,
+                        start_value,
                         base_value,
                     );
                 }
@@ -1860,10 +1917,12 @@ impl App {
             .find(|t| t.property == property || t.property == "all")
             .cloned()
         else { return; };
-        let Some(old_value) = css::style_property_value(&box_ref.style, property) else { return; };
-        if old_value == new_value { return; }
         let ptr = Rc::as_ptr(element) as usize;
-        self.transitions.start_transition(&ptr.to_string(), &transition, old_value, new_value.to_string());
+        // Start from what is on screen: a still-running reverse transition's
+        // interpolation when re-hovering mid-flight, else the tree value.
+        let Some(old_value) = self.displayed_value(ptr, property, element) else { return; };
+        if old_value == new_value { return; }
+        self.transitions.start_transition_on(&ptr.to_string(), property, &transition, old_value, new_value.to_string());
     }
 
     /// Apply an IPC command to the live document.
@@ -2006,15 +2065,16 @@ impl App {
             else {
                 continue;
             };
-            let Some(old_value) = css::style_property_value(&box_ref.style, property) else {
+            let ptr = Rc::as_ptr(&element) as usize;
+            let Some(old_value) = self.displayed_value(ptr, property, &element) else {
                 continue;
             };
             if old_value == new_value {
                 continue;
             }
-            let ptr = Rc::as_ptr(&element) as usize;
-            self.transitions.start_transition(
+            self.transitions.start_transition_on(
                 &ptr.to_string(),
+                property,
                 &transition,
                 old_value,
                 new_value.to_string(),

@@ -44,10 +44,35 @@ impl AnimationEngine {
         }
     }
 
-    /// Start a transition on an element.
+    /// Start a transition on an element, keyed by the transition
+    /// definition's own property. Prefer [`Self::start_transition_on`]
+    /// when the concrete property being transitioned is known: a
+    /// definition with property `all` would otherwise key the transition
+    /// as `{element}:all`, and the animation tick would route its values
+    /// to a bogus `all` override instead of the real property (the
+    /// property then snaps instead of animating).
     pub fn start_transition(
         &mut self,
         element_id: &str,
+        transition: &Transition,
+        from_value: String,
+        to_value: String,
+    ) {
+        self.start_transition_on(
+            element_id,
+            &transition.property.clone(),
+            transition,
+            from_value,
+            to_value,
+        );
+    }
+
+    /// Start a transition for one concrete property (which may be covered
+    /// by an `all` transition definition).
+    pub fn start_transition_on(
+        &mut self,
+        element_id: &str,
+        property: &str,
         transition: &Transition,
         from_value: String,
         to_value: String,
@@ -56,11 +81,11 @@ impl AnimationEngine {
             // Zero-duration transitions complete instantly.
             return;
         }
-        let key = format!("{}:{}", element_id, transition.property);
+        let key = format!("{}:{}", element_id, property);
         self.transitions.insert(
             key,
             RunningTransition {
-                property: transition.property.clone(),
+                property: property.to_string(),
                 start_value: from_value,
                 end_value: to_value,
                 start_time: Instant::now(),
