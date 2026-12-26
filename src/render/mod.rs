@@ -3401,15 +3401,45 @@ fn apply_filter_buffer(buffer: &mut [u8], width: usize, height: usize, filter: &
         let amount = func.args.first().copied().unwrap_or(1.0);
         match func.name.as_str() {
             "blur" => {
-                // Premultiplied blur keeps semi-transparent edges from
-                // producing dark halos (the same straight-alpha issue the
-                // text-shadow blur had).
-                premultiply_rgba(buffer);
+                // The blur amount maps to a box-blur radius (two passes
+                // approximate a Gaussian). `blur(0)` — CSS's identity blur —
+                // must be a no-op: forcing a minimum radius rendered
+                // `blur(0)` exactly like `blur(2px)`, so the demo's
+                // `.fx-blur { filter: blur(2px) }` + `:hover { filter:
+                // blur(0) }` tile could never unblur on hover.
                 let blur = amount.max(0.0);
-                let radius = (blur / 2.0).round().clamp(1.0, 64.0) as i32;
-                box_blur_rgba(buffer, width, height, radius);
-                box_blur_rgba(buffer, width, height, radius);
-                unpremultiply_rgba(buffer);
+                let radius = (blur / 2.0).round() as i32;
+                if radius < 1 {
+                    // Sub-pixel amounts fade a 1px blur by the fractional
+                    // radius, so a transition towards blur(0) sharpens
+                    // continuously instead of snapping from radius 1 to
+                    // nothing.
+                    let frac = blur / 2.0;
+                    if frac <= 0.0 {
+                        continue;
+                    }
+                    let original = buffer.to_vec();
+                    premultiply_rgba(buffer);
+                    box_blur_rgba(buffer, width, height, 1);
+                    box_blur_rgba(buffer, width, height, 1);
+                    unpremultiply_rgba(buffer);
+                    for (px, orig) in buffer.chunks_exact_mut(4).zip(original.chunks_exact(4)) {
+                        for c in 0..4 {
+                            px[c] = clamp_u8(
+                                orig[c] as f32 + (px[c] as f32 - orig[c] as f32) * frac,
+                            );
+                        }
+                    }
+                } else {
+                    // Premultiplied blur keeps semi-transparent edges from
+                    // producing dark halos (the same straight-alpha issue the
+                    // text-shadow blur had).
+                    let radius = radius.min(64);
+                    premultiply_rgba(buffer);
+                    box_blur_rgba(buffer, width, height, radius);
+                    box_blur_rgba(buffer, width, height, radius);
+                    unpremultiply_rgba(buffer);
+                }
             }
             "brightness" => {
                 let k = amount.max(0.0);
@@ -3778,7 +3808,13 @@ fn shape_contains(shape: &ClipShape, x: f32, y: f32, width: f32, height: f32) ->
     match shape {
         ClipShape::None => true,
         ClipShape::Inset(top, right, bottom, left, round) => {
-            let _ = round;
+            // A rounded inset clips along rounded corners, like a browser.
+            if *round > 0.0 {
+                let rw = width - *left - *right;
+                let rh = height - *top - *bottom;
+                let r = (*round).min(rw.min(rh) / 2.0).max(0.0);
+                return rounded_rect_contains(x, y, *left, *top, rw, rh, r, r, r, r);
+            }
             x >= *left && x <= width - *right && y >= *top && y <= height - *bottom
         }
         ClipShape::Circle(cx, cy, r) => {
@@ -3808,6 +3844,13 @@ fn shape_contains(shape: &ClipShape, x: f32, y: f32, width: f32, height: f32) ->
 }
 
 /// Zero the alpha of pixels outside a `clip-path`.
+///
+/// Coverage is antialiased: boundary pixels get fractional alpha (4×4
+/// supersampling, the same technique as the rounded-rect masks) instead of a
+/// hard keep/drop at the pixel centre. With a hard edge, a shallow polygon
+/// diagonal stair-stepped at one full pixel per row — the demo's
+/// `polygon(0 0, 100% 12%, 100% 100%, 0 88%)` tile looked jagged and its
+/// diagonal did not read as a straight line.
 fn apply_clip_path_mask(buffer: &mut [u8], width: usize, height: usize, clip_path: &str) {
     if clip_path.trim().is_empty() {
         return;
@@ -3817,15 +3860,103 @@ fn apply_clip_path_mask(buffer: &mut [u8], width: usize, height: usize, clip_pat
     if matches!(shape, ClipShape::None) {
         return;
     }
+    // The five-point fast path in `clip_shape_coverage` is exact only for
+    // convex shapes; a non-convex polygon always supersamples.
+    let convex = clip_shape_is_convex(&shape);
     for y in 0..height {
         for x in 0..width {
-            let inside = shape_contains(&shape, x as f32 + 0.5, y as f32 + 0.5, w, h);
-            if !inside {
+            let cov = clip_shape_coverage(&shape, convex, x as f32, y as f32, w, h);
+            if cov < 1.0 {
                 let idx = (y * width + x) * 4;
-                buffer[idx + 3] = 0;
+                buffer[idx + 3] = clamp_u8(buffer[idx + 3] as f32 * cov);
             }
         }
     }
+}
+
+/// Is the clip shape convex? Rect, circle and ellipse are convex by
+/// construction; a polygon is checked with a sign-consistent cross-product
+/// walk (collinear vertices skipped).
+fn clip_shape_is_convex(shape: &ClipShape) -> bool {
+    match shape {
+        ClipShape::None | ClipShape::Inset(..) | ClipShape::Circle(..)
+        | ClipShape::Ellipse(..) => true,
+        ClipShape::Polygon(points) => {
+            let n = points.len();
+            if n < 3 {
+                return true;
+            }
+            let mut sign = 0i8;
+            for i in 0..n {
+                let a = points[i];
+                let b = points[(i + 1) % n];
+                let c = points[(i + 2) % n];
+                let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+                if cross.abs() <= f32::EPSILON {
+                    continue;
+                }
+                let s = if cross > 0.0 { 1i8 } else { -1i8 };
+                if sign == 0 {
+                    sign = s;
+                } else if sign != s {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Fractional coverage of the pixel whose top-left corner sits at (px, py).
+///
+/// A five-point probe (centre + corners) classifies deep-in / deep-out
+/// pixels without supersampling — for a convex shape, a pixel whose corners
+/// and centre are all inside is fully covered. Boundary pixels supersample
+/// `n × n` points per pixel, matching `rounded_rect_coverage`.
+fn clip_shape_coverage(
+    shape: &ClipShape,
+    convex: bool,
+    px: f32,
+    py: f32,
+    width: f32,
+    height: f32,
+) -> f32 {
+    const SUB: u32 = 4;
+    let mut any_in = false;
+    let mut all_in = true;
+    for (sx, sy) in [
+        (px + 0.5, py + 0.5),
+        (px, py),
+        (px + 1.0, py),
+        (px, py + 1.0),
+        (px + 1.0, py + 1.0),
+    ] {
+        if shape_contains(shape, sx, sy, width, height) {
+            any_in = true;
+        } else {
+            all_in = false;
+        }
+    }
+    if convex {
+        if all_in {
+            return 1.0;
+        }
+        if !any_in {
+            return 0.0;
+        }
+    }
+    let step = 1.0 / SUB as f32;
+    let mut inside = 0u32;
+    for j in 0..SUB {
+        for i in 0..SUB {
+            let sx = px + (i as f32 + 0.5) * step;
+            let sy = py + (j as f32 + 0.5) * step;
+            if shape_contains(shape, sx, sy, width, height) {
+                inside += 1;
+            }
+        }
+    }
+    inside as f32 / (SUB * SUB) as f32
 }
 
 /// Multiply the alpha channel by a `mask-image` (raster mask only).
@@ -4052,5 +4183,156 @@ fn draw_column_rules(
             width.max(1.0) as u32,
             height,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `blur(0)` is CSS's identity blur. The renderer used to clamp the box
+    // radius to a minimum of 1, so `blur(0)` rendered exactly like
+    // `blur(2px)` and the demo's `.fx-blur:hover { filter: blur(0) }` tile
+    // could never unblur. The buffer is a vertical step edge so the blur has
+    // something to spread (a uniform image is a box-blur fixed point).
+    #[test]
+    fn blur_zero_is_a_no_op() {
+        let (w, h) = (16usize, 16usize);
+        let step = || -> Vec<u8> {
+            let mut buf = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) * 4;
+                    buf[idx] = 30;
+                    buf[idx + 1] = 90;
+                    buf[idx + 2] = 200;
+                    buf[idx + 3] = if x < 8 { 255 } else { 0 };
+                }
+            }
+            buf
+        };
+        let original = step();
+
+        let mut zero = original.clone();
+        apply_filter_buffer(&mut zero, w, h, "blur(0)");
+        assert_eq!(zero, original, "blur(0) must not change the buffer");
+
+        let mut zero_px = original.clone();
+        apply_filter_buffer(&mut zero_px, w, h, "blur(0px)");
+        assert_eq!(zero_px, original, "blur(0px) must not change the buffer");
+
+        let mut none = original.clone();
+        apply_filter_buffer(&mut none, w, h, "none");
+        assert_eq!(none, original, "filter: none must not change the buffer");
+
+        // A real blur still blurs: the opaque pixel next to the edge picks up
+        // transparency from its neighbourhood.
+        let mut blurred = original.clone();
+        apply_filter_buffer(&mut blurred, w, h, "blur(2px)");
+        assert_ne!(blurred, original, "blur(2px) must blur");
+        let edge_alpha = blurred[(0 * w + 7) * 4 + 3];
+        assert!(edge_alpha < 255, "edge pixel softened, got {edge_alpha}");
+    }
+
+    // Sub-pixel blur amounts fade continuously towards blur(0) instead of
+    // snapping: 0.6px is weaker than 0.9px, and both are weaker than 1px.
+    #[test]
+    fn sub_pixel_blur_fades_smoothly() {
+        let (w, h) = (16usize, 16usize);
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                buf[idx] = 30;
+                buf[idx + 1] = 90;
+                buf[idx + 2] = 200;
+                buf[idx + 3] = if x < 8 { 255 } else { 0 };
+            }
+        }
+        let alpha_after = |filter: &str| {
+            let mut buf = buf.clone();
+            apply_filter_buffer(&mut buf, w, h, filter);
+            // The opaque pixel adjacent to the edge loses more alpha the
+            // stronger the blur is.
+            buf[(0 * w + 7) * 4 + 3]
+        };
+        let none = alpha_after("blur(0)");
+        let weak = alpha_after("blur(0.6px)");
+        let strong = alpha_after("blur(0.9px)");
+        let full = alpha_after("blur(1px)");
+        assert_eq!(none, 255, "blur(0) keeps the edge pixel opaque");
+        assert!(weak < none, "0.6px blurs a little");
+        assert!(strong < weak, "0.9px blurs more than 0.6px");
+        assert!(full < strong, "1px blurs more than 0.9px");
+        assert!(full > 0, "1px blur does not erase the pixel");
+    }
+
+    // The demo's `.fx-clip-poly` tile: a shallow diagonal must land on the
+    // analytic line (straight), and the boundary must be antialiased
+    // (fractional coverage), not a hard 0/255 stair-step.
+    #[test]
+    fn polygon_clip_diagonal_is_straight_and_antialiased() {
+        let (w, h) = (300usize, 200usize);
+        // polygon(0 0, 100% 12%, 100% 100%, 0 88%): top edge runs from
+        // (0, 0) to (300, 24).
+        let shape = parse_clip_shape("polygon(0 0, 100% 12%, 100% 100%, 0 88%)", w as f32, h as f32);
+        let ClipShape::Polygon(points) = &shape else {
+            panic!("polygon did not parse");
+        };
+        assert_eq!(points[1], (300.0, 24.0), "12% height resolves to 24px");
+        let convex = clip_shape_is_convex(&shape);
+        assert!(convex, "the demo polygon is convex");
+
+        // For every column, the row where coverage crosses 50% must sit
+        // within one pixel of the analytic edge y = 0.08 * x.
+        for x in [10usize, 60, 120, 180, 240, 290] {
+            let analytic = 0.08 * (x as f32 + 0.5);
+            let mut crossing = None;
+            for y in 0..40usize.min(h) {
+                let cov = clip_shape_coverage(&shape, convex, x as f32, y as f32, w as f32, h as f32);
+                if cov >= 0.5 {
+                    crossing = Some(y as f32);
+                    break;
+                }
+            }
+            let Some(crossing) = crossing else {
+                panic!("column {x}: no 50% crossing found near the top edge");
+            };
+            assert!(
+                (crossing - analytic).abs() <= 1.0,
+                "column {x}: 50% crossing at row {crossing}, analytic edge at {analytic}"
+            );
+        }
+
+        // The boundary pixel itself must have partial coverage: the edge is
+        // antialiased, not a hard stair-step.
+        let mut partial = 0usize;
+        for y in 20..32usize {
+            for x in 0..w {
+                let cov = clip_shape_coverage(&shape, convex, x as f32, y as f32, w as f32, h as f32);
+                if cov > 0.0 && cov < 1.0 {
+                    partial += 1;
+                }
+            }
+        }
+        assert!(partial >= 10, "expected antialiased boundary pixels, got {partial}");
+    }
+
+    // `inset(… round r)` must clip along rounded corners (the radius used to
+    // be parsed and then ignored).
+    #[test]
+    fn inset_round_clips_corners() {
+        let (w, h) = (100.0f32, 100.0f32);
+        let shape = parse_clip_shape("inset(10px round 20px)", w, h);
+        let convex = clip_shape_is_convex(&shape);
+        // Centre stays inside.
+        assert!(clip_shape_coverage(&shape, convex, 45.0, 45.0, w, h) == 1.0);
+        // The sharp corner of the inset rect (10,10) is outside the rounded
+        // corner; the point 10px along the diagonal from the corner centre
+        // stays inside.
+        let corner_cut = clip_shape_coverage(&shape, convex, 13.0, 13.0, w, h);
+        assert!(corner_cut < 1.0, "sharp inset corner must be cut by round");
+        // A pixel fully inside the rounded corner circle stays full.
+        assert_eq!(clip_shape_coverage(&shape, convex, 26.0, 26.0, w, h), 1.0);
     }
 }

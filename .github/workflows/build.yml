@@ -91,6 +91,14 @@ jobs:
           rustup target add i686-linux-android
           rustup target add x86_64-linux-android
 
+      # sdl2-sys is built with `use-bindgen` on Android (the pregenerated
+      # bindings hard-code 64-bit struct sizes and fail const-eval on the
+      # 32-bit ABIs). bindgen needs a host libclang at build time.
+      - name: Install libclang (bindgen requirement)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+
       - name: Install Android SDK and NDK
         uses: android-actions/setup-android@v3
         with:

@@ -51,7 +51,15 @@ euclid = "0.22"
 
 # Android builds SDL2 from source (bundled) so the APK ships libSDL2.so.
 [target.'cfg(target_os = "android")'.dependencies]
-sdl2 = { version = "0.39", features = ["bundled"] }
+# `use-bindgen` is required on Android: sdl2-sys's pregenerated bindings carry
+# compile-time struct-size assertions hard-coded for a 64-bit host
+# (`["Size of SDL_Surface"][size_of::<SDL_Surface>() - 96usize]`), and on the
+# 32-bit ABIs (armeabi-v7a, x86) the smaller pointer widths make those
+# assertions fail const-eval with E0080 — the whole APK build dies.
+# With `use-bindgen`, sdl2-sys generates the bindings per target (its build
+# script passes `-target` when cross-compiling, and cargo-ndk exports the NDK
+# sysroot through BINDGEN_EXTRA_CLANG_ARGS), so every ABI gets correct layouts.
+sdl2 = { version = "0.39", features = ["bundled", "use-bindgen"] }
 
 [features]
 default = ["media-mpv"]
