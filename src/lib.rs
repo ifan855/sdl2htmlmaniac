@@ -6,3 +6,7 @@ pub mod render;
 pub mod ipc;
 pub mod events;
 pub mod animation;
+pub mod platform;
+
+#[cfg(target_os = "android")]
+pub mod android;
