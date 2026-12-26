@@ -2131,7 +2131,7 @@ fn is_focusable(handle: &html::Handle) -> bool {
 }
 
 /// Text-entry controls that accept typed characters.
-fn is_text_input(handle: &html::Handle) -> bool {
+pub fn is_text_input(handle: &html::Handle) -> bool {
     match html::tag_name(handle).as_deref() {
         Some("textarea") => true,
         Some("input") => {

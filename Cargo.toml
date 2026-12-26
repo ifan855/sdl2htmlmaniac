@@ -49,13 +49,14 @@ data-url = "0.3"
 # Geometry
 euclid = "0.22"
 
-# Android JNI (only on Android target)
+# Android builds SDL2 from source (bundled) so the APK ships libSDL2.so.
 [target.'cfg(target_os = "android")'.dependencies]
 sdl2 = { version = "0.38", features = ["bundled"] }
-jni = "0.21"
 
 [features]
 default = ["media-mpv"]
+# Compile-check the Android entry point on a desktop host.
+android-host-check = []
 # Enables <video> playback via libmpv's software render API.
 # If libmpv is not installed at build time, video gracefully falls back to
 # showing the poster / a placeholder.

@@ -11,14 +11,14 @@
     <application
         android:label="sdl2htmlmaniac"
         android:icon="@drawable/ic_launcher"
+        android:hardwareAccelerated="true"
         android:allowBackup="true"
         android:theme="@style/SDLTheme">
         <activity
             android:name="org.libsdl.app.SDLActivity"
             android:label="sdl2htmlmaniac"
-            android:configChanges="layoutDirection|locale|screenSize|orientation|keyboard|keyboardHidden|navigation"
-            android:launchMode="singleInstance"
-            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|screenSize|smallestScreenSize|screenLayout|orientation|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|colorMode|mcc|mnc|touchscreen"
+            android:launchMode="singleTask"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -1370,7 +1370,7 @@ pub(crate) fn layout_element_box(
             }
         }
         if let Some((i, target_y)) = legend_index {
-            let mut legend = &mut b.children[i];
+            let legend = &mut b.children[i];
             move_box_to(legend, content.origin.x, target_y);
             // Push every following child below the legend when the top
             // padding cannot hold the legend's lower half.

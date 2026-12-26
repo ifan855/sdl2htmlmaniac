@@ -221,6 +221,20 @@ impl Default for FontManager {
 /// (serif, monospace, …) are translated to concrete candidates.
 fn resolve_family<'a>(family: &'a str, default_family: &'a str) -> String {
     let trimmed = family.trim_matches(|c| c == '"' || c == '\'');
+    // Android ships Roboto/Noto under /system/fonts; map the generic CSS
+    // families to names that exist there so pages render in the real face
+    // instead of "whatever font file the fallback walk finds first".
+    #[cfg(target_os = "android")]
+    {
+        match trimmed.to_lowercase().as_str() {
+            "" | "sans-serif" | "default" | "system-ui" | "ui-sans-serif" => {
+                return "Roboto".to_string();
+            }
+            "serif" => return "NotoSerif".to_string(),
+            "monospace" => return "DroidSansMono".to_string(),
+            _ => {}
+        }
+    }
     match trimmed.to_lowercase().as_str() {
         "" | "sans-serif" | "default" | "system-ui" | "ui-sans-serif" => default_family.to_string(),
         "serif" => "DejaVu Serif".to_string(),
@@ -465,7 +479,16 @@ fn font_directories() -> Vec<PathBuf> {
             PathBuf::from(home).join("Library/Fonts"),
         ]
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        // Android ships its fonts outside the usual Linux locations.
+        vec![
+            PathBuf::from("/system/fonts"),
+            PathBuf::from("/product/fonts"),
+            PathBuf::from("/system/font"),
+        ]
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         let home = std::env::var("HOME").unwrap_or_default();
         vec![

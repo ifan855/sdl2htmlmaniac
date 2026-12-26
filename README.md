@@ -135,16 +135,29 @@ cd android && gradle assembleDebug
 
 The APK is debug-signed and installable on Android 5.0+ devices.
 
+### Android runtime
+
+The app boots into the embedded feature tour (the APK has no filesystem
+page to load). It follows the device orientation — nothing forces
+landscape — and the stock SDL2 Java glue (`org.libsdl.app.SDLActivity`)
+starts the Rust runtime through the standard `SDL_main` export, so
+surface, input and audio lifecycles are handled by SDL itself.
+
 ## Android Touch Features
 
-On Android, the renderer uses native touch events (not mouse translation):
+The Android entry point drives the same [`App`] runtime as the desktop
+window, with finger events mapped to pointer semantics:
 
-- **Touch events**: `touchstart`, `touchmove`, `touchend`, `touchcancel`, `tap`, `longpress`, `swipe`
-- **CSS `:active`**: applied while a finger is touching an element
-- **Touch event listeners**: register commands via IPC or HTML attributes
-- **FPS overlay**: toggleable on-screen frame rate display
-- **Scroll**: drag to scroll the document
-- **Tap**: activates links, checkboxes, selects, and summary/details elements
+- **Tap**: hover + press + release — activates links, checkboxes, radios,
+  `<select>` cycling and `details`/`summary` disclosure, exactly like a
+  desktop click
+- **Drag**: scrolls the document; releasing after a drag never clicks
+  through (drag detection cancels the click)
+- **CSS `:active`**: applied while a finger is down, with transitions
+- **Text fields**: focusing an input opens the soft keyboard; the back
+  button closes it, and pressing back elsewhere exits the app
+- **Animations/transitions/hover**: full engine parity with the desktop
+  build (keyframes, transitions, `:hover` chains)
 
 ## Run
 

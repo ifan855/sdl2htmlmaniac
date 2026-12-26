@@ -1,879 +1,214 @@
-//! Android-specific main entry point and touch event handling.
+//! Android entry point.
 //!
-//! This module provides the Android version of the application:
-//! - Touch event handling (no mouse translation)
-//! - Touch-specific CSS pseudo-classes (:active, :hover equivalents)
-//! - FPS overlay
-//! - Demo loader GUI
-//! - Asset-based file loading
+//! SDL2's Java glue (`org.libsdl.app.SDLActivity`, the stock upstream file)
+//! loads `libSDL2.so` and `libsdl2htmlmaniac.so`, waits for the window
+//! surface, then dlopens the app library and calls `SDL_main` on its own
+//! "SDLThread" — exactly the contract a desktop binary satisfies with `main`.
+//!
+//! The runtime below drives the same [`App`] the desktop loop uses, with
+//! finger events mapped to pointer semantics (tap = click, drag = scroll) and
+//! Android's back button wired to focus/exit behaviour.
 
-pub mod jni;
-
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use sdl2::event::{Event, WindowEvent};
+use sdl2::keyboard::Keycode;
+use sdl2::mouse::MouseButton;
 
-use crate::animation::AnimationEngine;
-use crate::assets::AssetStore;
-use crate::css::parser::{self, StyleSheet};
-use crate::css::{self, Keyframe};
-use crate::events::{EventListener, EventSystem};
-use crate::html;
-use crate::layout::{
-    find_box_by_element, layout_document, LayoutBox, LayoutContext, PixelPoint,
-};
+use crate::app::{is_text_input, App};
 use crate::render;
 
-/// Touch state for a single finger.
-#[derive(Clone)]
-struct TouchState {
-    finger_id: i64,
-    start_x: f32,
-    start_y: f32,
-    current_x: f32,
-    current_y: f32,
-    start_time: Instant,
-    /// The element that was touched first (for :active state)
-    active_element: Option<html::Handle>,
-    /// Whether this touch has moved beyond the slop threshold
-    moved: bool,
-}
+/// Target frame time: 60 Hz, same budget as the desktop loop.
+const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
 
-/// Touch event types we dispatch to listeners.
-pub const TOUCH_START: &str = "touchstart";
-pub const TOUCH_MOVE: &str = "touchmove";
-pub const TOUCH_END: &str = "touchend";
-pub const TOUCH_CANCEL: &str = "touchcancel";
-pub const TAP: &str = "tap";
-pub const LONG_PRESS: &str = "longpress";
-pub const SWIPE: &str = "swipe";
+/// SDL2's Android entry point (exported by `lib.rs` as `SDL_main`).
+pub fn sdl_main(_argc: i32, _argv: *const *const std::os::raw::c_char) -> i32 {
+    env_logger::init();
+    // Marquees animate against the process-start clock; pin it first.
+    crate::layout::init_marquee_clock();
 
-/// Long press duration threshold (500ms).
-const LONG_PRESS_THRESHOLD: Duration = Duration::from_millis(500);
-/// Tap movement slop (10 pixels).
-const TAP_SLOP: f32 = 10.0;
-/// Swipe velocity threshold (pixels per second).
-const SWIPE_VELOCITY_THRESHOLD: f32 = 500.0;
+    // The demo page is embedded at compile time: an APK has no filesystem
+    // path the desktop CLI would accept, so Android always boots into the
+    // feature tour.
+    let html_source = crate::app::demo_html().to_string();
 
-/// Manages touch state and dispatches touch events.
-pub struct TouchManager {
-    /// Active touches by finger ID
-    touches: std::collections::HashMap<i64, TouchState>,
-    /// Currently active (touch-down) element for :active CSS
-    active_element: Option<html::Handle>,
-    /// Long press timer state
-    long_press_candidate: Option<(i64, Instant, html::Handle)>,
-}
-
-impl TouchManager {
-    pub fn new() -> Self {
-        Self {
-            touches: std::collections::HashMap::new(),
-            active_element: None,
-            long_press_candidate: None,
+    let sdl_context = match sdl2::init() {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("SDL2 init failed: {}", e);
+            return 1;
         }
-    }
+    };
 
-    /// Handle a touch down event. Returns the element that was touched.
-    pub fn on_touch_down(
-        &mut self,
-        finger_id: i64,
-        x: f32,
-        y: f32,
-        layout: &LayoutBox,
-        scroll_y: f32,
-    ) -> Option<html::Handle> {
-        let content_y = y + scroll_y;
-        let element = pick_element_at(layout, x, content_y);
-
-        self.touches.insert(
-            finger_id,
-            TouchState {
-                finger_id,
-                start_x: x,
-                start_y: y,
-                current_x: x,
-                current_y: y,
-                start_time: Instant::now(),
-                active_element: element.clone(),
-                moved: false,
-            },
-        );
-
-        // Set :active state on the touched element
-        if let Some(ref el) = element {
-            self.active_element = Some(el.clone());
-            self.long_press_candidate = Some((finger_id, Instant::now(), el.clone()));
+    let mut app = match App::new(html_source, None, None) {
+        Ok(app) => app,
+        Err(e) => {
+            eprintln!("Failed to parse the demo document: {}", e);
+            return 1;
         }
+    };
 
-        element
-    }
-
-    /// Handle a touch move event. Returns true if the touch moved beyond slop.
-    pub fn on_touch_move(&mut self, finger_id: i64, x: f32, y: f32) -> bool {
-        if let Some(touch) = self.touches.get_mut(&finger_id) {
-            touch.current_x = x;
-            touch.current_y = y;
-            let dx = x - touch.start_x;
-            let dy = y - touch.start_y;
-            if dx * dx + dy * dy > TAP_SLOP * TAP_SLOP {
-                touch.moved = true;
-                // Cancel long press candidate if moved
-                self.long_press_candidate = None;
-            }
-            touch.moved
-        } else {
-            false
+    let mut canvas = match render::create_window(&sdl_context, "sdl2htmlmaniac", 1080, 1920) {
+        Ok(canvas) => canvas,
+        Err(e) => {
+            eprintln!("Window creation failed: {}", e);
+            return 1;
         }
-    }
+    };
 
-    /// Handle a touch up event. Returns (element, is_tap, is_long_press, velocity).
-    pub fn on_touch_up(
-        &mut self,
-        finger_id: i64,
-        layout: &LayoutBox,
-        scroll_y: f32,
-    ) -> Option<TouchResult> {
-        let touch = self.touches.remove(&finger_id)?;
-        let duration = touch.start_time.elapsed();
+    let (width, height) = canvas
+        .output_size()
+        .unwrap_or((1080, 1920));
+    app.ctx.viewport_width = width as f32;
+    app.ctx.viewport_height = height as f32;
+    app.relayout();
 
-        let dx = touch.current_x - touch.start_x;
-        let dy = touch.current_y - touch.start_y;
-        let dist_sq = dx * dx + dy * dy;
+    let mut event_pump = match sdl_context.event_pump() {
+        Ok(pump) => pump,
+        Err(e) => {
+            eprintln!("Failed to create event pump: {}", e);
+            return 1;
+        }
+    };
 
-        // Determine the element at the release point
-        let content_y = touch.current_y + scroll_y;
-        let release_element = pick_element_at(layout, touch.current_x, content_y);
+    // One renderer for the whole session (owns the font manager).
+    let mut renderer = render::Renderer::new(&mut canvas);
 
-        let is_tap = !touch.moved && dist_sq < TAP_SLOP * TAP_SLOP && duration < LONG_PRESS_THRESHOLD;
-        let is_long_press = !touch.moved && duration >= LONG_PRESS_THRESHOLD;
+    // Single-finger pointer state: (finger id, last x, last y) while a drag
+    // scroll is in progress. Multi-touch gestures beyond one finger are
+    // ignored, like a basic mobile browser.
+    let mut finger: Option<(i64, i32, i32)> = None;
+    let mut text_input_active = false;
+    let mut running = true;
 
-        // Calculate velocity for swipe detection
-        let velocity = if duration.as_millis() > 0 {
-            let dist = dist_sq.sqrt();
-            dist / duration.as_secs_f32()
-        } else {
-            0.0
-        };
-        let is_swipe = velocity > SWIPE_VELOCITY_THRESHOLD && dist_sq > TAP_SLOP * TAP_SLOP * 4.0;
-
-        // Clear :active state
-        self.active_element = None;
-        self.long_press_candidate = None;
-
-        Some(TouchResult {
-            element: release_element.or(touch.active_element),
-            is_tap,
-            is_long_press,
-            is_swipe,
-            velocity,
-            dx,
-            dy,
-            duration,
-        })
-    }
-
-    /// Handle touch cancel.
-    pub fn on_touch_cancel(&mut self, finger_id: i64) {
-        self.touches.remove(&finger_id);
-        self.active_element = None;
-        self.long_press_candidate = None;
-    }
-
-    /// Check if a long press should fire (call periodically in the event loop).
-    pub fn check_long_press(&mut self) -> Option<html::Handle> {
-        let (finger_id, start_time, element) = self.long_press_candidate.clone()?;
-        if start_time.elapsed() >= LONG_PRESS_THRESHOLD {
-            if let Some(touch) = self.touches.get(&finger_id) {
-                if !touch.moved {
-                    self.long_press_candidate = None;
-                    return Some(element);
+    while running {
+        let frame_start = Instant::now();
+        for event in event_pump.poll_iter() {
+            match event {
+                Event::Quit { .. } => {
+                    running = false;
                 }
-            }
-        }
-        None
-    }
-
-    /// Get the currently active element (for :active CSS).
-    pub fn active_element(&self) -> Option<&html::Handle> {
-        self.active_element.as_ref()
-    }
-}
-
-pub struct TouchResult {
-    pub element: Option<html::Handle>,
-    pub is_tap: bool,
-    pub is_long_press: bool,
-    pub is_swipe: bool,
-    pub velocity: f32,
-    pub dx: f32,
-    pub dy: f32,
-    pub duration: Duration,
-}
-
-/// Pick the topmost element at the given coordinates.
-fn pick_element_at(layout: &LayoutBox, x: f32, y: f32) -> Option<html::Handle> {
-    fn pick_box(root: &LayoutBox, x: f32, y: f32) -> Option<&LayoutBox> {
-        if !root.rect.contains(PixelPoint::new(x, y)) {
-            return None;
-        }
-        for child in root.children.iter().rev() {
-            if let Some(found) = pick_box(child, x, y) {
-                return Some(found);
-            }
-        }
-        Some(root)
-    }
-
-    pick_box(layout, x, y).map(|b| b.element.clone())
-}
-
-/// Android application state.
-pub struct AndroidApp {
-    dom: html::RcDom,
-    stylesheets: Vec<StyleSheet>,
-    keyframes: std::collections::HashMap<String, Vec<Keyframe>>,
-    ctx: LayoutContext,
-    layout: LayoutBox,
-    events: EventSystem,
-    transitions: AnimationEngine,
-    touch_manager: TouchManager,
-    scroll_y: f32,
-    max_scroll_y: f32,
-    dirty: bool,
-    show_fps: bool,
-    frame_times: std::collections::VecDeque<f64>,
-    last_fps_update: Instant,
-    fps: f64,
-}
-
-impl AndroidApp {
-    pub fn new(html_source: String) -> Result<Self> {
-        let dom = html::parse_html(&html_source);
-        let mut stylesheets = Vec::new();
-        collect_inline_styles(&dom, &mut stylesheets);
-
-        let mut keyframes = std::collections::HashMap::new();
-        for sheet in &stylesheets {
-            for (name, frames) in &sheet.keyframes {
-                keyframes.insert(name.clone(), frames.clone());
-            }
-        }
-
-        let mut ctx = LayoutContext::default();
-        ctx.assets = Rc::new(RefCell::new(AssetStore::new(None)));
-        let layout = layout_document(&dom.document, &stylesheets, &ctx);
-
-        Ok(Self {
-            dom,
-            stylesheets,
-            keyframes,
-            ctx,
-            layout,
-            events: EventSystem::new(),
-            transitions: AnimationEngine::new(),
-            touch_manager: TouchManager::new(),
-            scroll_y: 0.0,
-            max_scroll_y: 0.0,
-            dirty: false,
-            show_fps: true,
-            frame_times: std::collections::VecDeque::new(),
-            last_fps_update: Instant::now(),
-            fps: 0.0,
-        })
-    }
-
-    pub fn relayout(&mut self) {
-        self.ctx.frame_epoch += 1;
-        self.layout = layout_document(&self.dom.document, &self.stylesheets, &self.ctx);
-        let content_bottom = self.layout.rect.max_y();
-        let max_child_bottom = max_bottom(&self.layout);
-        let content_h = content_bottom.max(max_child_bottom);
-        self.max_scroll_y = (content_h - self.ctx.viewport_height).max(0.0);
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-        self.dirty = false;
-    }
-
-    pub fn set_viewport(&mut self, width: f32, height: f32) {
-        self.ctx.viewport_width = width;
-        self.ctx.viewport_height = height;
-    }
-
-    pub fn handle_touch_down(&mut self, finger_id: i64, x: f32, y: f32) {
-        if let Some(element) = self
-            .touch_manager
-            .on_touch_down(finger_id, x, y, &self.layout, self.scroll_y)
-        {
-            // Dispatch touchstart event
-            self.dispatch_touch_event(TOUCH_START, &element);
-            // Apply :active CSS
-            self.set_active_state(&element, true);
-            self.dirty = true;
-        }
-    }
-
-    pub fn handle_touch_move(&mut self, finger_id: i64, x: f32, y: f32) {
-        let moved = self.touch_manager.on_touch_move(finger_id, x, y);
-        if moved {
-            // Dispatch touchmove event on the active element
-            if let Some(ref element) = self.touch_manager.active_element().cloned() {
-                self.dispatch_touch_event(TOUCH_MOVE, &element);
-            }
-            // Scroll the document
-            if let Some(touch) = self.touch_manager.touches.get(&finger_id) {
-                let dy = touch.current_y - touch.start_y;
-                self.scroll_y = (self.scroll_y - dy * 0.5).clamp(0.0, self.max_scroll_y);
-                self.dirty = true;
-            }
-        }
-    }
-
-    pub fn handle_touch_up(&mut self, finger_id: i64) {
-        if let Some(result) = self
-            .touch_manager
-            .on_touch_up(finger_id, &self.layout, self.scroll_y)
-        {
-            if let Some(ref element) = result.element {
-                // Clear :active state
-                self.set_active_state(element, false);
-
-                // Dispatch touchend
-                self.dispatch_touch_event(TOUCH_END, element);
-
-                if result.is_tap {
-                    self.dispatch_touch_event(TAP, element);
-                    // Also dispatch click for compatibility
-                    self.dispatch_touch_event("click", element);
-                    // Activate element (checkbox, link, etc.)
-                    self.activate_element(element);
-                } else if result.is_long_press {
-                    self.dispatch_touch_event(LONG_PRESS, element);
-                } else if result.is_swipe {
-                    self.dispatch_touch_event(SWIPE, element);
+                Event::Window {
+                    win_event: WindowEvent::Resized(w, h),
+                    ..
                 }
-            }
-            self.dirty = true;
-        }
-    }
-
-    pub fn handle_touch_cancel(&mut self, finger_id: i64) {
-        self.touch_manager.on_touch_cancel(finger_id);
-        if let Some(ref element) = self.touch_manager.active_element().cloned() {
-            self.set_active_state(element, false);
-            self.dispatch_touch_event(TOUCH_CANCEL, element);
-        }
-        self.dirty = true;
-    }
-
-    pub fn check_long_press(&mut self) {
-        if let Some(element) = self.touch_manager.check_long_press() {
-            self.dispatch_touch_event(LONG_PRESS, &element);
-        }
-    }
-
-    fn dispatch_touch_event(&mut self, event: &str, element: &html::Handle) {
-        let commands = self.events.dispatch(event, element);
-        for command in commands {
-            let _ = self.handle_command(command);
-        }
-    }
-
-    fn set_active_state(&mut self, element: &html::Handle, active: bool) {
-        let ptr = Rc::as_ptr(element) as usize;
-        if active {
-            // Apply :active pseudo-class styles
-            let props = self.get_pseudo_declarations(element, "active");
-            if !props.is_empty() {
-                // Store as an override
-                self.ctx
-                    .style_overrides
-                    .entry(ptr)
-                    .or_default()
-                    .extend(props.into_iter().map(|(k, v)| (k, v)));
-            }
-        } else {
-            // Remove :active overrides
-            if let Some(overrides) = self.ctx.style_overrides.get_mut(&ptr) {
-                overrides.retain(|(k, _)| !is_active_property(k));
-            }
-        }
-    }
-
-    fn get_pseudo_declarations(&self, element: &html::Handle, pseudo: &str) -> Vec<(String, String)> {
-        let parent = html::element_parent_handle(element);
-        let (siblings, index) = match parent {
-            Some(p) => {
-                let element_children: Vec<html::Handle> = html::children(&p)
-                    .into_iter()
-                    .filter(html::is_element)
-                    .collect();
-                let index = element_children
-                    .iter()
-                    .position(|h| Rc::ptr_eq(h, element))
-                    .unwrap_or(0);
-                (element_children, index)
-            }
-            None => (Vec::new(), 0),
-        };
-
-        let env = parser::MediaEnv::new(self.ctx.viewport_width, self.ctx.viewport_height);
-        let mut matched: Vec<(u32, &parser::StyleRule)> = Vec::new();
-        for sheet in &self.stylesheets {
-            for rule in &sheet.rules {
-                if rule.pseudo.is_some() {
-                    continue;
+                | Event::Window {
+                    win_event: WindowEvent::SizeChanged(w, h),
+                    ..
+                } => {
+                    app.ctx.viewport_width = w as f32;
+                    app.ctx.viewport_height = h as f32;
+                    app.dirty = true;
                 }
-                if let Some(ref media) = rule.media {
-                    if !parser::media_matches(media, &env) {
+                Event::FingerDown { finger_id, x, y, .. } => {
+                    let (px, py) = to_pixels(x, y, width, height);
+                    // Taps hover and press like a mouse click: the app's
+                    // pointer pipeline handles :hover/:active, drag
+                    // detection and click activation on release.
+                    app.handle_mouse_move(px, py);
+                    app.handle_mouse_down(MouseButton::Left, px, py);
+                    finger = Some((finger_id, px, py));
+                }
+                Event::FingerMotion { finger_id, x, y, .. } => {
+                    let Some((id, _, last_y)) = finger else {
+                        continue;
+                    };
+                    if id != finger_id {
                         continue;
                     }
+                    let (px, py) = to_pixels(x, y, width, height);
+                    // Keep drag detection alive so releasing after a scroll
+                    // does not click through (the app cancels the click when
+                    // a drag started).
+                    app.handle_mouse_move(px, py);
+                    let dy = py - last_y;
+                    if dy != 0 {
+                        app.scroll_by(-(dy as f32));
+                    }
+                    finger = Some((id, px, py));
                 }
-                for selector in &rule.selectors {
-                    if selector_matches_pseudo(selector, element, &siblings, index, pseudo) {
-                        matched.push((css::selector_specificity(selector), rule));
-                        break;
+                Event::FingerUp { finger_id, x, y, .. } => {
+                    let (px, py) = to_pixels(x, y, width, height);
+                    if finger.map(|(id, _, _)| id) == Some(finger_id) {
+                        app.handle_mouse_up(MouseButton::Left, px, py);
+                        finger = None;
+                    }
+                    app.refresh_hover_at(px, py);
+                }
+                Event::KeyDown {
+                    keycode,
+                    keymod,
+                    repeat,
+                    ..
+                } => {
+                    // Android's back button surfaces as AC_BACK, which the
+                    // sdl2 crate reports as Escape.
+                    if keycode == Some(Keycode::Escape) {
+                        let focused_input = app
+                            .focused_element
+                            .as_ref()
+                            .map(is_text_input)
+                            .unwrap_or(false);
+                        if focused_input {
+                            app.focus_element(None);
+                            text_input_active = false;
+                            let _ = sdl_context
+                                .video()
+                                .map(|v| v.text_input().stop());
+                        } else {
+                            running = false;
+                        }
+                    } else {
+                        let shift = keymod.intersects(
+                            sdl2::keyboard::Mod::LSHIFTMOD | sdl2::keyboard::Mod::RSHIFTMOD,
+                        );
+                        app.handle_key_down(keycode, shift, repeat);
                     }
                 }
+                Event::TextInput { text, .. } => {
+                    app.handle_text_input(&text);
+                }
+                _ => {}
             }
         }
 
-        matched.sort_by_key(|(specificity, _)| *specificity);
-        let mut result: Vec<(String, String)> = Vec::new();
-        for (_, rule) in matched {
-            for decl in &rule.declarations {
-                if decl.property.starts_with("--") {
-                    continue;
-                }
-                let value = css::declaration_to_string(&decl.value);
-                if let Some(existing) = result.iter_mut().find(|(p, _)| p == &decl.property) {
-                    existing.1 = value;
+        // Open/close the soft keyboard with the focused element.
+        let focused_input = app
+            .focused_element
+            .as_ref()
+            .map(is_text_input)
+            .unwrap_or(false);
+        if focused_input != text_input_active {
+            text_input_active = focused_input;
+            if let Ok(video) = sdl_context.video() {
+                if focused_input {
+                    video.text_input().start();
                 } else {
-                    result.push((decl.property.clone(), value));
+                    video.text_input().stop();
                 }
             }
         }
-        result
-    }
 
-    fn activate_element(&mut self, element: &html::Handle) {
-        // Toggle checkboxes
-        if is_checkable(element) {
-            self.toggle_checked(element);
+        app.tick_animations();
+        if app.dirty {
+            app.relayout();
         }
-        // Cycle selects
-        let mut cursor = Some(element.clone());
-        while let Some(current) = cursor {
-            if html::tag_name(&current).as_deref() == Some("select") {
-                self.cycle_select(&current);
-                return;
-            }
-            cursor = html::element_parent_handle(&current);
-        }
-        // Handle links
-        if let Some(link) = closest_ancestor(element, &|h| {
-            html::tag_name(h).as_deref() == Some("a")
-        }) {
-            if let Some(href) = html::get_attribute(&link, "href") {
-                if let Some(fragment) = href.strip_prefix('#') {
-                    self.scroll_to_fragment(fragment);
-                }
-            }
-        }
-        // Handle details/summary
-        if let Some(summary) = closest_ancestor(element, &|h| {
-            html::tag_name(h).as_deref() == Some("summary")
-        }) {
-            if let Some(details) = closest_ancestor(&summary, &|h| {
-                html::tag_name(h).as_deref() == Some("details")
-            }) {
-                if html::get_attribute(&details, "open").is_some() {
-                    remove_dom_attribute(&details, "open");
-                } else {
-                    set_dom_attribute(&details, "open", "");
-                }
-                self.dirty = true;
-            }
+        app.register_web_fonts(&mut renderer);
+        renderer.render(&app.layout, &app.ctx, app.scroll_y);
+
+        // Frame pacing. When vsync is active `present()` already blocks, so
+        // only the remainder of the 60 Hz budget is slept.
+        if let Some(rest) = FRAME_BUDGET.checked_sub(frame_start.elapsed()) {
+            std::thread::sleep(rest);
         }
     }
-
-    fn toggle_checked(&mut self, element: &html::Handle) {
-        let input_type = html::get_attribute(element, "type")
-            .unwrap_or_else(|| "text".to_string())
-            .to_lowercase();
-        if input_type == "checkbox" {
-            if html::get_attribute(element, "checked").is_some() {
-                remove_dom_attribute(element, "checked");
-            } else {
-                set_dom_attribute(element, "checked", "");
-            }
-            self.dirty = true;
-        }
-    }
-
-    fn cycle_select(&mut self, element: &html::Handle) {
-        let options: Vec<html::Handle> = html::children(element)
-            .into_iter()
-            .filter(|c| html::tag_name(c).as_deref() == Some("option"))
-            .collect();
-        if options.is_empty() {
-            return;
-        }
-        let current = options
-            .iter()
-            .position(|o| html::get_attribute(o, "selected").is_some());
-        let next = match current {
-            Some(index) => (index + 1) % options.len(),
-            None => 0,
-        };
-        for (index, option) in options.iter().enumerate() {
-            if index == next {
-                set_dom_attribute(option, "selected", "");
-            } else {
-                remove_dom_attribute(option, "selected");
-            }
-        }
-        self.dirty = true;
-    }
-
-    fn scroll_to_fragment(&mut self, fragment: &str) {
-        let wanted = fragment.trim().to_string();
-        if wanted.is_empty() {
-            return;
-        }
-        let target = html::find_all(&self.dom.document, &|h: &html::Handle| {
-            html::get_id(h).as_deref() == Some(wanted.as_str())
-                || (html::tag_name(h).as_deref() == Some("a")
-                    && html::get_attribute(h, "name").as_deref() == Some(wanted.as_str()))
-        })
-        .into_iter()
-        .next();
-        if let Some(target) = target {
-            if let Some(layout_box) = find_box_by_element(&self.layout, &target) {
-                self.scroll_y = layout_box.rect.origin.y.clamp(0.0, self.max_scroll_y.max(0.0));
-                self.dirty = true;
-            }
-        }
-    }
-
-    fn handle_command(&mut self, command: crate::ipc::Command) -> crate::ipc::Response {
-        use crate::ipc::{Command, Response};
-        match command {
-            Command::AddEventListener { selector, event, command } => {
-                self.events.add_listener(EventListener {
-                    selector,
-                    event,
-                    command: *command,
-                });
-                Response::Ok
-            }
-            Command::RemoveEventListener { selector, event } => {
-                self.events.remove_listeners(&selector, &event);
-                Response::Ok
-            }
-            Command::SetStyle { selector, property, value } => {
-                let matches = css::find_all_matches(&self.dom.document, &selector);
-                for element in matches {
-                    set_dom_attribute(&element, &format!("data-style-{}", property), &value);
-                }
-                self.dirty = true;
-                Response::Ok
-            }
-            _ => Response::Error {
-                message: "Command not supported on Android".to_string(),
-            },
-        }
-    }
-
-    pub fn tick(&mut self) {
-        self.check_long_press();
-        // Update FPS counter
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_fps_update).as_secs_f64();
-        if elapsed >= 1.0 {
-            let avg = self.frame_times.iter().sum::<f64>() / self.frame_times.len() as f64;
-            self.fps = if avg > 0.0 { 1.0 / avg } else { 0.0 };
-            self.frame_times.clear();
-            self.last_fps_update = now;
-        }
-    }
-
-    pub fn record_frame_time(&mut self, duration: f64) {
-        self.frame_times.push_back(duration);
-        if self.frame_times.len() > 60 {
-            self.frame_times.pop_front();
-        }
-    }
-
-    pub fn toggle_fps(&mut self) {
-        self.show_fps = !self.show_fps;
-    }
-
-    pub fn render_fps_overlay(&self, _renderer: &mut render::Renderer) {
-        if !self.show_fps {
-            return;
-        }
-        // Draw FPS text in the top-right corner
-        // This is a simplified overlay - the full implementation would
-        // use the renderer's text drawing capabilities
-        let fps_text = format!("{:.1} FPS", self.fps);
-        println!("FPS: {}", fps_text);
-    }
-
-    pub fn layout(&self) -> &LayoutBox {
-        &self.layout
-    }
-
-    pub fn ctx(&self) -> &LayoutContext {
-        &self.ctx
-    }
-
-    pub fn scroll_y(&self) -> f32 {
-        self.scroll_y
-    }
-
-    pub fn dirty(&self) -> bool {
-        self.dirty
-    }
-
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
-    }
+    0
 }
 
-fn is_checkable(element: &html::Handle) -> bool {
-    if html::tag_name(element).as_deref() != Some("input") {
-        return false;
-    }
-    let input_type = html::get_attribute(element, "type")
-        .unwrap_or_else(|| "text".to_string())
-        .to_lowercase();
-    input_type == "checkbox" || input_type == "radio"
-}
-
-fn is_active_property(prop: &str) -> bool {
-    // Properties commonly set in :active rules
-    matches!(
-        prop,
-        "background-color" | "color" | "opacity" | "transform" | "border-color"
+/// SDL finger coordinates are normalised (0.0–1.0); convert to window pixels.
+fn to_pixels(x: f32, y: f32, width: u32, height: u32) -> (i32, i32) {
+    (
+        (x * width as f32).round().clamp(0.0, width.saturating_sub(1) as f32) as i32,
+        (y * height as f32).round().clamp(0.0, height.saturating_sub(1) as f32) as i32,
     )
-}
-
-fn max_bottom(layout: &LayoutBox) -> f32 {
-    let mut max = layout.rect.max_y();
-    for child in &layout.children {
-        max = max.max(max_bottom(child));
-    }
-    max
-}
-
-fn closest_ancestor(
-    element: &html::Handle,
-    predicate: &dyn Fn(&html::Handle) -> bool,
-) -> Option<html::Handle> {
-    let mut cursor = html::element_parent_handle(element);
-    while let Some(current) = cursor {
-        if predicate(&current) {
-            return Some(current.clone());
-        }
-        cursor = html::element_parent_handle(&current);
-    }
-    None
-}
-
-fn collect_inline_styles(dom: &html::RcDom, stylesheets: &mut Vec<StyleSheet>) {
-    let style_elements = html::find_all(&dom.document, &|h| {
-        html::tag_name(h).as_deref() == Some("style")
-    });
-    for style_el in style_elements {
-        let css_text = html::text_content(&style_el);
-        if !css_text.trim().is_empty() {
-            stylesheets.push(StyleSheet::parse(&css_text));
-        }
-    }
-}
-
-fn remove_dom_attribute(element: &html::Handle, name: &str) {
-    use markup5ever::LocalName;
-    use markup5ever_rcdom::NodeData;
-
-    if let NodeData::Element { attrs, .. } = &element.data {
-        let local: LocalName = name.to_lowercase().as_str().into();
-        let mut borrowed = attrs.borrow_mut();
-        borrowed.retain(|a| a.name.local != local);
-    }
-}
-
-fn set_dom_attribute(element: &html::Handle, name: &str, value: &str) {
-    use markup5ever::{Attribute, LocalName, Namespace, QualName};
-    use markup5ever_rcdom::NodeData;
-
-    if let NodeData::Element { attrs, .. } = &element.data {
-        let local: LocalName = name.to_lowercase().as_str().into();
-        let mut borrowed = attrs.borrow_mut();
-        if let Some(existing) = borrowed.iter_mut().find(|a| a.name.local == local) {
-            existing.value = value.into();
-        } else {
-            borrowed.push(Attribute {
-                name: QualName {
-                    prefix: None,
-                    ns: Namespace::from(""),
-                    local,
-                },
-                value: value.into(),
-            });
-        }
-    }
-}
-
-fn selector_matches_pseudo(
-    selector: &parser::Selector,
-    element: &html::Handle,
-    siblings: &[html::Handle],
-    index: usize,
-    pseudo: &str,
-) -> bool {
-    use parser::{Selector, SimpleSelector};
-
-    if let Selector::PseudoClass(inner, p) = selector {
-        if p == pseudo {
-            return selector_matches_base(inner, element, siblings, index);
-        }
-        return false;
-    }
-
-    if let Selector::Compound(parts) = selector {
-        let has = parts
-            .iter()
-            .any(|p| matches!(p, SimpleSelector::PseudoClass(s) if s == pseudo));
-        if !has {
-            return false;
-        }
-        return parts.iter().all(|p| match p {
-            SimpleSelector::PseudoClass(s) if s == pseudo => true,
-            SimpleSelector::PseudoClass(_) => false,
-            other => simple_matches(other, element, siblings, index),
-        });
-    }
-
-    match selector {
-        Selector::Descendant(anc, desc) => {
-            if !selector_matches_pseudo(desc, element, siblings, index, pseudo) {
-                return false;
-            }
-            let mut current = html::element_parent_handle(element);
-            while let Some(parent) = current {
-                if selector_matches_base(anc, &parent, &[], 0) {
-                    return true;
-                }
-                current = html::element_parent_handle(&parent);
-            }
-            false
-        }
-        Selector::Child(parent_selector, child_selector) => {
-            if !selector_matches_pseudo(child_selector, element, siblings, index, pseudo) {
-                return false;
-            }
-            if let Some(parent) = html::element_parent_handle(element) {
-                return selector_matches_base(parent_selector, &parent, &[], 0);
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn selector_matches_base(
-    selector: &parser::Selector,
-    element: &html::Handle,
-    siblings: &[html::Handle],
-    index: usize,
-) -> bool {
-    use parser::Selector;
-    match selector {
-        Selector::Universal => true,
-        Selector::Type(tag) => html::tag_name(element).as_deref() == Some(tag.as_str()),
-        Selector::Class(class) => html::has_class(element, class),
-        Selector::Id(id) => html::get_id(element).as_deref() == Some(id.as_str()),
-        Selector::Compound(parts) => parts
-            .iter()
-            .all(|p| simple_matches(p, element, siblings, index)),
-        Selector::Descendant(anc, desc) => {
-            if !selector_matches_base(desc, element, siblings, index) {
-                return false;
-            }
-            let mut current = html::element_parent_handle(element);
-            while let Some(parent) = current {
-                if selector_matches_base(anc, &parent, &[], 0) {
-                    return true;
-                }
-                current = html::element_parent_handle(&parent);
-            }
-            false
-        }
-        Selector::Child(parent_selector, child_selector) => {
-            if !selector_matches_base(child_selector, element, siblings, index) {
-                return false;
-            }
-            if let Some(parent) = html::element_parent_handle(element) {
-                return selector_matches_base(parent_selector, &parent, &[], 0);
-            }
-            false
-        }
-        _ => css::matches_selector(
-            element,
-            &simple_selector_fallback(selector),
-            siblings,
-            index,
-        ),
-    }
-}
-
-fn simple_matches(
-    selector: &parser::SimpleSelector,
-    element: &html::Handle,
-    siblings: &[html::Handle],
-    index: usize,
-) -> bool {
-    use parser::SimpleSelector;
-    match selector {
-        SimpleSelector::Universal => true,
-        SimpleSelector::Type(tag) => html::tag_name(element).as_deref() == Some(tag.as_str()),
-        SimpleSelector::Class(class) => html::has_class(element, class),
-        SimpleSelector::Id(id) => html::get_id(element).as_deref() == Some(id.as_str()),
-        SimpleSelector::AttributePresent(name) => html::get_attribute(element, name).is_some(),
-        SimpleSelector::AttributeEquals(name, value) => {
-            html::get_attribute(element, name).as_deref() == Some(value.as_str())
-        }
-        SimpleSelector::AttributeIncludes(name, value) => html::get_attribute(element, name)
-            .map(|v| v.split_whitespace().any(|w| w == value))
-            .unwrap_or(false),
-        SimpleSelector::AttributeStartsWith(name, value) => html::get_attribute(element, name)
-            .map(|v| v.starts_with(value))
-            .unwrap_or(false),
-        SimpleSelector::AttributeEndsWith(name, value) => html::get_attribute(element, name)
-            .map(|v| v.ends_with(value))
-            .unwrap_or(false),
-        SimpleSelector::AttributeSubstring(name, value) => html::get_attribute(element, name)
-            .map(|v| v.contains(value))
-            .unwrap_or(false),
-        SimpleSelector::AttributeDashEquals(name, value) => html::get_attribute(element, name)
-            .map(|v| v == *value || v.starts_with(&format!("{}-", value)))
-            .unwrap_or(false),
-        SimpleSelector::FirstChild => index == 0,
-        SimpleSelector::LastChild => index + 1 == siblings.len(),
-        _ => true,
-    }
-}
-
-fn simple_selector_fallback(selector: &parser::Selector) -> String {
-    use parser::Selector;
-    match selector {
-        Selector::Type(tag) => tag.clone(),
-        Selector::Class(class) => format!(".{}", class),
-        Selector::Id(id) => format!("#{}", id),
-        Selector::Universal => "*".to_string(),
-        _ => "*".to_string(),
-    }
 }
