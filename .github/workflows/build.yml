@@ -93,11 +93,17 @@ jobs:
 
       # sdl2-sys is built with `use-bindgen` on Android (the pregenerated
       # bindings hard-code 64-bit struct sizes and fail const-eval on the
-      # 32-bit ABIs). bindgen needs a host libclang at build time.
+      # 32-bit ABIs). bindgen needs a host libclang: the pip wheel pins a
+      # version that parses the NDK 26 builtin headers cleanly. A distro
+      # libclang (clang >= 20) rejects the NDK's arm_neon.h when bindgen
+      # parses SDL_cpuinfo.h for aarch64 (`float16x8_t` vector-conversion
+      # errors), which is why we do not use libclang-dev here.
       - name: Install libclang (bindgen requirement)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libclang-dev
+          python3 -m venv "$HOME/.clangenv"
+          "$HOME/.clangenv/bin/pip" install libclang==18.1.1
+          LIBCLANG_PATH="$("$HOME/.clangenv/bin/python" -c 'import clang, os; print(os.path.join(os.path.dirname(clang.__file__), "native"))')"
+          echo "LIBCLANG_PATH=$LIBCLANG_PATH" >> "$GITHUB_ENV"
 
       - name: Install Android SDK and NDK
         uses: android-actions/setup-android@v3
