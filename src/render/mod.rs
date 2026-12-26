@@ -3958,32 +3958,3 @@ fn draw_column_rules(
         ));
     }
 }
-layout::multicol_columns(style, content, ctx, font_px) else {
-        return;
-    };
-    let width = match &style.column_rule_width {
-        Length::Auto | Length::None => 1.0,
-        length => resolve_len(length.clone(), font_px, ctx, content.width()),
-    };
-    if width <= 0.0 {
-        return;
-    }
-    let color = Color::rgba(
-        style.column_rule_color.r,
-        style.column_rule_color.g,
-        style.column_rule_color.b,
-        style.column_rule_color.a * opacity,
-    );
-    canvas.set_draw_color(color.to_sdl2_color());
-    let top = content.origin.y + oy;
-    let height = content.height().max(0.0) as u32;
-    for i in 1..multicol.count {
-        let x = content.origin.x + ox + i as f32 * (multicol.width + multicol.gap) - multicol.gap / 2.0;
-        let _ = canvas.fill_rect(SdlRect::new(
-            (x - width / 2.0) as i32,
-            top as i32,
-            width.max(1.0) as u32,
-            height,
-        ));
-    }
-}
