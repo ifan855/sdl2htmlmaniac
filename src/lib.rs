@@ -1,3 +1,4 @@
+pub mod app;
 pub mod assets;
 pub mod html;
 pub mod css;

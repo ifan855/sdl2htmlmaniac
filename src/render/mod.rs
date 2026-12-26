@@ -234,6 +234,8 @@ pub(crate) struct GpuCache {
     shadows: StdHashMap<ShadowKey, OwnedTexture>,
     /// Padding margin for each baked shadow texture.
     shadow_margins: StdHashMap<ShadowKey, i32>,
+    /// Rounded border ring coverage masks, one per (shape, side).
+    border_rings: StdHashMap<(RingKeyShape, usize), OwnedTexture>,
     effects: StdHashMap<EffectKey, OwnedTexture>,
     backdrops: StdHashMap<BackdropKey, OwnedTexture>,
     videos: StdHashMap<usize, VideoEntry>,
@@ -258,6 +260,7 @@ impl GpuCache {
             masks: StdHashMap::new(),
             gradients: StdHashMap::new(),
             shadows: StdHashMap::new(),
+            border_rings: StdHashMap::new(),
             shadow_margins: StdHashMap::new(),
             effects: StdHashMap::new(),
             backdrops: StdHashMap::new(),
@@ -510,6 +513,23 @@ fn render_box(
             let rect = layout_box.rect;
             let w = rect.width().ceil().max(1.0) as u32;
             let h = rect.height().ceil().max(1.0) as u32;
+            // A box-shadow on the element (or its subtree) reaches past the
+            // border box; capturing only the border rect used to clip the
+            // shadow hard at the box edge (a hovered card's glow died at its
+            // border). Pad the capture by the shadow's outward extent —
+            // except when a filter/clip/mask post-process runs, whose
+            // coordinates are relative to the unpadded box.
+            let pad = if has_effects {
+                0
+            } else {
+                style
+                    .box_shadow
+                    .as_deref()
+                    .map(box_shadow_margin)
+                    .unwrap_or(0)
+            };
+            let cw = (w as i32 + 2 * pad).max(1) as u32;
+            let ch = (h as i32 + 2 * pad).max(1) as u32;
             // Cached composite of a filter/clip-path/mask: while the element,
             // its size, its effects and the document epoch are unchanged, the
             // expensive capture + CPU filter + re-upload is skipped and the
@@ -531,9 +551,9 @@ fn render_box(
                     return;
                 }
             }
-            if let Ok(mut target) = textures.create_texture_target(PixelFormatEnum::ARGB8888, w, h) {
-                let local_ox = -rect.origin.x;
-                let local_oy = -rect.origin.y;
+            if let Ok(mut target) = textures.create_texture_target(PixelFormatEnum::ARGB8888, cw, ch) {
+                let local_ox = -rect.origin.x + pad as f32;
+                let local_oy = -rect.origin.y + pad as f32;
                 let mut captured: Option<Vec<u8>> = None;
                 let volatile = std::cell::Cell::new(false);
                 let target_result = canvas.with_texture_canvas(&mut target, |tc| {
@@ -550,7 +570,7 @@ fn render_box(
                     volatile.set(gpu.animated);
                     if has_effects {
                         if let Ok(buffer) = tc.read_pixels(
-                            Some(SdlRect::new(0, 0, w, h)),
+                            Some(SdlRect::new(0, 0, cw, ch)),
                             PixelFormatEnum::ABGR8888,
                         ) {
                             captured = Some(buffer);
@@ -560,12 +580,12 @@ fn render_box(
                 if target_result.is_ok() {
                     // Filter / clip-path / mask: post-process the rendered pixels.
                     if let Some(mut buffer) = captured {
-                        let (bw, bh) = (w as usize, h as usize);
+                        let (bw, bh) = (cw as usize, ch as usize);
                         apply_filter_buffer(&mut buffer, bw, bh, &style.filter);
                         apply_clip_path_mask(&mut buffer, bw, bh, &style.clip_path);
                         apply_mask_image(&mut buffer, bw, bh, &style.mask_image, layout_box, ctx);
                         if let Ok(mut processed) =
-                            textures.create_texture_static(PixelFormatEnum::ABGR8888, w, h)
+                            textures.create_texture_static(PixelFormatEnum::ABGR8888, cw, ch)
                         {
                             if processed.update(None, &buffer, bw * 4).is_ok() {
                                 if let Some(key) = effect_key.as_ref() {
@@ -598,13 +618,16 @@ fn render_box(
                         }
                     }
                     let (tx, ty, sx, sy, angle) = decompose_transform(style, ctx, layout_box);
-                    let dest_w = (w as f32 * sx).max(1.0) as i32;
-                    let dest_h = (h as f32 * sy).max(1.0) as i32;
-                    let cx_offset = ((w as f32 * (sx - 1.0)) / 2.0) as i32;
-                    let cy_offset = ((h as f32 * (sy - 1.0)) / 2.0) as i32;
+                    let dest_w = ((cw as f32) * sx).max(1.0) as i32;
+                    let dest_h = ((ch as f32) * sy).max(1.0) as i32;
+                    // The capture's centre stays the box centre (the pad is
+                    // symmetric), so position the scaled capture so its centre
+                    // lands on the translated box centre.
+                    let dest_x = rect.origin.x + ox + tx + w as f32 / 2.0 - dest_w as f32 / 2.0;
+                    let dest_y = rect.origin.y + oy + ty + h as f32 / 2.0 - dest_h as f32 / 2.0;
                     let dest = SdlRect::new(
-                        (rect.origin.x + ox + tx) as i32 - cx_offset,
-                        (rect.origin.y + oy + ty) as i32 - cy_offset,
+                        dest_x as i32,
+                        dest_y as i32,
                         dest_w as u32,
                         dest_h as u32,
                     );
@@ -724,15 +747,31 @@ fn render_box_flat(
         paint_backdrop_filter(canvas, textures, gpu, layout_box, ctx, sdl_rect, scroll_y);
     }
 
-    // Box shadow (drawn behind the box).
+    // Outset box shadows are drawn behind the box; inset ones paint on top of
+    // the background (like browsers: background < inset shadow < border <
+    // content). Drawing inset shadows first used to hide them completely
+    // under the background fill.
+    let inset_shadow = style
+        .box_shadow
+        .as_ref()
+        .map(|s| split_shadow_tokens(s).first().map(|t| t.eq_ignore_ascii_case("inset")) == Some(true))
+        .unwrap_or(false);
     if let Some(ref shadow) = style.box_shadow {
-        draw_box_shadow(canvas, textures, gpu, sdl_rect, radii, shadow, opacity);
+        if !inset_shadow {
+            draw_box_shadow(canvas, textures, gpu, sdl_rect, radii, shadow, opacity);
+        }
     }
 
     // Background and border (with rounded corners).
     paint_background_and_border(
         canvas, textures, gpu, layout_box, ctx, sdl_rect, radii, opacity,
     );
+
+    if let Some(ref shadow) = style.box_shadow {
+        if inset_shadow {
+            draw_box_shadow(canvas, textures, gpu, sdl_rect, radii, shadow, opacity);
+        }
+    }
 
     // Multi-column rules (`column-rule`).
     draw_column_rules(canvas, layout_box, ctx, ox, oy, opacity);
@@ -1080,8 +1119,6 @@ fn paint_background_and_border(
         style.border_color_at(3),
     ];
     let has_border = widths.iter().any(|w| *w > 0.0) && styles.iter().any(|s| s.is_visible());
-    let uniform_solid = styles.iter().all(|s| *s == BorderStyle::Solid)
-        && colors.windows(2).all(|w| w[0] == w[1]);
     let radii_zero = !any_positive(radii);
 
     let (top_w, right_w, bottom_w, left_w) = (widths[0], widths[1], widths[2], widths[3]);
@@ -1120,25 +1157,252 @@ fn paint_background_and_border(
         inner_radii
     };
 
-    if !radii_zero && uniform_solid {
-        // Rounded box: paint the border ring, then the padding box over it.
-        let border = apply_opacity(colors[0], opacity);
-        fill_rounded(canvas, textures, gpu, rect, radii, border.to_sdl2_color());
-        if bg_color.a > 0.0 {
-            fill_rounded(canvas, textures, gpu, inner, inner_radii, bg_color.to_sdl2_color());
-        }
-        paint_background_image(canvas, textures, gpu, layout_box, ctx, inner, inner_radii, opacity);
-        return;
-    }
-
-    // Square corners, or per-side / dashed borders: background first, then
-    // each edge painted independently.
+    // Background first, then the border. Rounded corners go through the
+    // masked ring painter, which handles uniform *and* per-side border
+    // colours correctly (a `border-radius: 50%` spinner with a different
+    // `border-top-color` used to fall back to straight edges — a diamond).
     if bg_color.a > 0.0 {
         fill_rounded(canvas, textures, gpu, bg_rect, bg_radii, bg_color.to_sdl2_color());
     }
     paint_background_image(canvas, textures, gpu, layout_box, ctx, inner, inner_radii, opacity);
     if has_border {
+        if !radii_zero {
+            paint_border_rounded(canvas, textures, gpu, rect, radii, widths, styles, colors, opacity);
+        } else {
+            paint_border_sides(canvas, rect, widths, styles, colors, opacity);
+        }
+    }
+}
+
+/// Paint a rounded border ring with per-side colours: each edge is a masked
+/// GPU blit of the side's trapezoid clipped to the ring between the rounded
+/// outer rect and the rounded inner rect. This is what makes things like the
+/// classic spinner (`border-radius: 50%` with a different `border-top-color`)
+/// render as a circle instead of a rotated square.
+#[allow(clippy::too_many_arguments)]
+fn paint_border_rounded(
+    canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
+    rect: SdlRect,
+    radii: [f32; 4],
+    widths: [f32; 4],
+    styles: [BorderStyle; 4],
+    colors: [Color; 4],
+    opacity: f32,
+) {
+    // Dashed/dotted/double edges keep the square-corner painter (rare with
+    // rounded corners, and segments would need arc-aware clipping anyway).
+    let solid = styles.iter().all(|s| *s == BorderStyle::Solid || !s.is_visible());
+    if !solid {
         paint_border_sides(canvas, rect, widths, styles, colors, opacity);
+        return;
+    }
+    let (top_w, right_w, bottom_w, left_w) = (
+        widths[0].round().max(0.0),
+        widths[1].round().max(0.0),
+        widths[2].round().max(0.0),
+        widths[3].round().max(0.0),
+    );
+    let w = rect.width() as i32;
+    let h = rect.height() as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let key = BorderRingKey {
+        w: w as u32,
+        h: h as u32,
+        r: [
+            radii[0].round().max(0.0) as u32,
+            radii[1].round().max(0.0) as u32,
+            radii[2].round().max(0.0) as u32,
+            radii[3].round().max(0.0) as u32,
+        ],
+        t: top_w as u32,
+        rr: right_w as u32,
+        b: bottom_w as u32,
+        l: left_w as u32,
+    };
+    for (side, color) in [(0usize, colors[0]), (1, colors[1]), (2, colors[2]), (3, colors[3])] {
+        let width = [top_w, right_w, bottom_w, left_w][side];
+        if width <= 0.0 || !styles[side].is_visible() {
+            continue;
+        }
+        if gpu.border_rings.get(&(key.clone(), side)).is_none() {
+            let Some(surface) = make_border_ring_surface(key.w, key.h, key.r, key.t, key.rr, key.b, key.l, side)
+            else {
+                continue;
+            };
+            if let Ok(tex) = textures.create_texture_from_surface(&surface) {
+                gpu.border_rings.insert((key.clone(), side), OwnedTexture::from_texture(tex));
+            } else {
+                continue;
+            }
+        }
+        let Some(entry) = gpu.border_rings.get_mut(&(key.clone(), side)) else {
+            continue;
+        };
+        let texture = &mut entry.0;
+        let c = apply_opacity(color, opacity).to_sdl2_color();
+        texture.set_blend_mode(BlendMode::Blend);
+        texture.set_color_mod(c.r, c.g, c.b);
+        let _ = texture.set_alpha_mod(c.a);
+        let _ = canvas.copy(texture, None, rect);
+        texture.set_color_mod(255, 255, 255);
+        texture.set_alpha_mod(255);
+    }
+}
+
+/// One cached rounded-border ring (per side).
+type BorderRingKey = RingKeyShape;
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct RingKeyShape {
+    w: u32,
+    h: u32,
+    r: [u32; 4],
+    t: u32,
+    rr: u32,
+    b: u32,
+    l: u32,
+}
+
+/// Build the coverage surface for one side of a rounded border ring.
+/// `side`: 0=top, 1=right, 2=bottom, 3=left. Corner pixels are split along
+/// the diagonal between the outer and inner corners, like browsers do.
+fn make_border_ring_surface(
+    w: u32,
+    h: u32,
+    radii: [u32; 4],
+    top: u32,
+    right: u32,
+    bottom: u32,
+    left: u32,
+    side: usize,
+) -> Option<Surface<'static>> {
+    let mut surface = Surface::new(w.max(1), h.max(1), PixelFormatEnum::ARGB8888).ok()?;
+    let pitch = surface.pitch() as usize;
+    let radii_f = [
+        radii[0] as f32,
+        radii[1] as f32,
+        radii[2] as f32,
+        radii[3] as f32,
+    ];
+    let rect = SdlRect::new(0, 0, w.max(1), h.max(1));
+    let outer_spans = rounded_rect_spans(rect, radii_f);
+    let inner_w = (w as i32 - left as i32 - right as i32).max(0);
+    let inner_h = (h as i32 - top as i32 - bottom as i32).max(0);
+    let inner_rect = SdlRect::new(left as i32, top as i32, inner_w.max(0) as u32, inner_h.max(0) as u32);
+    let inner_radii = [
+        (radii[0] as f32 - top.max(left) as f32).max(0.0),
+        (radii[1] as f32 - top.max(right) as f32).max(0.0),
+        (radii[2] as f32 - bottom.max(right) as f32).max(0.0),
+        (radii[3] as f32 - bottom.max(left) as f32).max(0.0),
+    ];
+    let inner_spans = rounded_rect_spans(inner_rect, inner_radii);
+    let inner_rows: std::collections::HashMap<i32, (i32, i32)> = inner_spans
+        .iter()
+        .map(|(y, x1, x2)| (*y, (*x1, *x2)))
+        .collect();
+
+    surface.with_lock_mut(|buf| {
+        for (y, ox1, ox2) in outer_spans.iter() {
+            if *y < 0 || (*y as usize) >= h as usize {
+                continue;
+            }
+            let y = *y;
+            let inner_span = inner_rows.get(&y).copied();
+            for x in *ox1..*ox2 {
+                if x < 0 || x as usize >= w as usize {
+                    continue;
+                }
+                // Inside the inner rect (or its rounded spans): not border.
+                let in_ring = match inner_span {
+                    Some((ix1, ix2)) => !(x >= ix1 && x < ix2),
+                    None => true,
+                };
+                if !in_ring {
+                    continue;
+                }
+                // Assign the pixel to a side. Corner regions (left of/right of
+                // the inner rect AND above/below it) split along the diagonal
+                // from the outer corner to the inner corner.
+                let s = side_of_pixel(
+                    x,
+                    y,
+                    w as i32,
+                    h as i32,
+                    inner_rect,
+                    radii_f,
+                    top as i32,
+                    right as i32,
+                    bottom as i32,
+                    left as i32,
+                );
+                if s != side {
+                    continue;
+                }
+                let idx = (y as usize) * pitch + (x as usize) * 4;
+                if idx + 3 < buf.len() {
+                    buf[idx] = 255;
+                    buf[idx + 1] = 255;
+                    buf[idx + 2] = 255;
+                    buf[idx + 3] = 255;
+                }
+            }
+        }
+    });
+    Some(surface)
+}
+
+/// Decide which border side owns a ring pixel. Corner regions split along the
+/// 45-degree diagonal between the outer and inner corners, like browsers do.
+#[allow(clippy::too_many_arguments)]
+fn side_of_pixel(
+    x: i32,
+    y: i32,
+    _w: i32,
+    _h: i32,
+    inner: SdlRect,
+    _radii: [f32; 4],
+    _top: i32,
+    _right: i32,
+    _bottom: i32,
+    _left: i32,
+) -> usize {
+    let ix = inner.x();
+    let iy = inner.y();
+    let ix2 = ix + inner.width() as i32;
+    let iy2 = iy + inner.height() as i32;
+    let dx_left = ix - x; // > 0 when the pixel is left of the inner rect
+    let dx_right = x - ix2; // > 0 when right of it
+    let dy_up = iy - y; // > 0 when above it
+    let dy_down = y - iy2; // > 0 when below it
+    if dx_left > 0 && dy_up > 0 {
+        // Top-left corner region.
+        return if dy_up >= dx_left { 0 } else { 3 };
+    }
+    if dx_right > 0 && dy_up > 0 {
+        // Top-right corner region.
+        return if dy_up >= dx_right { 0 } else { 1 };
+    }
+    if dx_left > 0 && dy_down > 0 {
+        // Bottom-left corner region.
+        return if dy_down >= dx_left { 2 } else { 3 };
+    }
+    if dx_right > 0 && dy_down > 0 {
+        // Bottom-right corner region.
+        return if dy_down >= dx_right { 2 } else { 1 };
+    }
+    // Pure edge bands.
+    if dy_up > 0 {
+        0
+    } else if dy_down > 0 {
+        2
+    } else if dx_left > 0 {
+        3
+    } else {
+        1
     }
 }
 
@@ -1441,6 +1705,38 @@ fn background_position(
 /// first time this exact shadow is seen, then a single GPU blit forever
 /// after. `inset` shadows are drawn as rings inside the box.
 #[allow(clippy::too_many_arguments)]
+/// Tokenize a shadow string on whitespace, keeping colour functions like
+/// `rgba(108, 140, 255, 0.45)` and `rgb(0 0 0 / 50%)` as one token. Splitting
+/// naively used to shatter the colour across four tokens, so every shadow
+/// with a spaced `rgba(...)` fell back to default black.
+fn split_shadow_tokens(shadow: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in shadow.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
 fn draw_box_shadow(
     canvas: &mut Canvas<Window>,
     textures: &TextureCreator<WindowContext>,
@@ -1450,16 +1746,17 @@ fn draw_box_shadow(
     shadow: &str,
     opacity: f32,
 ) {
-    let mut parts = shadow.split_whitespace();
-    let inset = matches!(parts.clone().next(), Some("inset"));
+    let tokens = split_shadow_tokens(shadow);
+    let mut iter = tokens.iter();
+    let inset = matches!(iter.clone().next(), Some(t) if t.eq_ignore_ascii_case("inset"));
     if inset {
-        parts.next();
+        iter.next();
     }
-    let num = |s: Option<&str>| s.and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
-    let off_x = num(parts.next()).unwrap_or(0.0);
-    let off_y = num(parts.next()).unwrap_or(0.0);
-    let blur = num(parts.next()).unwrap_or(0.0).max(0.0);
-    let mut spread = num(parts.next()).unwrap_or(0.0);
+    let num = |s: Option<&String>| s.and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
+    let off_x = num(iter.next()).unwrap_or(0.0);
+    let off_y = num(iter.next()).unwrap_or(0.0);
+    let blur = num(iter.next()).unwrap_or(0.0).max(0.0);
+    let mut spread = num(iter.next()).unwrap_or(0.0);
     if inset {
         // The demo authors inset rings with `0 0 0 2px` style values, where
         // the blur slot actually carries the ring width; treat blur as
@@ -1469,12 +1766,10 @@ fn draw_box_shadow(
             spread = blur;
         }
     }
-    let color = parts.fold(String::new(), |mut acc, s| {
-        acc.push_str(s);
-        acc.push(' ');
-        acc
-    });
-    let color = Color::parse(color.trim()).unwrap_or(Color::rgba(0, 0, 0, 0.5));
+    // Everything that remains is the colour (may be several joined tokens if
+    // it uses the space-separated `rgb(0 0 0 / 50%)` form).
+    let color_str = iter.cloned().collect::<Vec<_>>().join(" ");
+    let color = Color::parse(&color_str).unwrap_or(Color::rgba(0, 0, 0, 0.5));
     let key = ShadowKey {
         w: rect.width().max(1),
         h: rect.height().max(1),
@@ -1532,8 +1827,31 @@ fn draw_box_shadow(
     texture.set_alpha_mod(255);
 }
 
-/// Bake one shadow's layered coverage into a surface. Returns the surface
+/// Outward extent of one box-shadow layer in pixels (how far its ink can
+/// reach past the border box). Used to size offscreen effect captures so a
+/// transformed/filtered element keeps its full shadow, like a browser does.
+pub(crate) fn box_shadow_margin(shadow: &str) -> i32 {
+    let tokens = split_shadow_tokens(shadow);
+    let mut iter = tokens.iter();
+    let inset = matches!(iter.clone().next(), Some(t) if t.eq_ignore_ascii_case("inset"));
+    if inset {
+        iter.next();
+    }
+    let num = |s: Option<&String>| s.and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
+    let off_x = num(iter.next()).unwrap_or(0.0);
+    let off_y = num(iter.next()).unwrap_or(0.0);
+    let blur = num(iter.next()).unwrap_or(0.0).max(0.0);
+    let spread = num(iter.next()).unwrap_or(0.0).max(0.0);
+    (blur + spread + off_x.abs() + off_y.abs() + 4.0).ceil() as i32
+}
+
+/// Bake one shadow's coverage into a surface. Returns the surface
 /// plus the padding margin used around the box.
+///
+/// The coverage is a rounded rect blurred with two box-blur passes
+/// (approximating the Gaussian blur browsers use), so a `0 0 30px` glow
+/// reaches the full blur radius at roughly half strength like Firefox
+/// instead of fading to near-nothing after a few pixels.
 fn bake_shadow_surface(key: &ShadowKey) -> Option<(Surface<'static>, i32)> {
     let (r, g, b, a) = (
         key.rgba[0],
@@ -1543,61 +1861,79 @@ fn bake_shadow_surface(key: &ShadowKey) -> Option<(Surface<'static>, i32)> {
     );
     let blur = key.blur.max(0) as f32;
     let spread = key.spread.max(0) as f32;
-    let steps = ((blur.max(spread) / 3.0).ceil() as i32).clamp(1, 12) as f32;
-    let margin = (blur.max(0.0) + spread.max(0.0) + key.dx.abs() as f32 + key.dy.abs() as f32
-        + 4.0) as i32;
+    let margin = (blur + spread + key.dx.abs() as f32 + key.dy.abs() as f32 + 4.0) as i32;
     let w = key.w as usize + 2 * margin as usize;
     let h = key.h as usize + 2 * margin as usize;
-    let mut cov = vec![0f32; w * h];
     let radii = [
         key.r[0] as f32,
         key.r[1] as f32,
         key.r[2] as f32,
         key.r[3] as f32,
     ];
-    let layer_alpha = a * (0.65 / steps);
+    let mut cov = vec![0f32; w * h];
     if key.inset {
-        // Inset: layered rings between the box edge and an inner edge.
-        for i in (0..steps as i32).rev() {
-            let t = spread + blur * (i as f32 / steps);
-            let t = if t <= 0.0 { 1.5 } else { t };
-            let outer = SdlRect::new(
-                margin,
-                margin,
-                key.w.max(1),
-                key.h.max(1),
-            );
+        // Inset: box filled at 1.0, minus the (spread + blur)-softened inner
+        // rect. The ring is strongest at the box edge and feathers inward,
+        // matching a browser's inset shadow.
+        let inner_inset = (spread + blur).max(0.0);
+        let outer = SdlRect::new(margin, margin, key.w.max(1), key.h.max(1));
+        add_rounded_over(&mut cov, w, outer, radii, 1.0);
+        let inner_radii = [
+            (radii[0] - inner_inset).max(0.0),
+            (radii[1] - inner_inset).max(0.0),
+            (radii[2] - inner_inset).max(0.0),
+            (radii[3] - inner_inset).max(0.0),
+        ];
+        let mut soft = vec![0f32; w * h];
+        if blur > 0.0 && inner_inset as i32 * 2 < key.w as i32 && inner_inset as i32 * 2 < key.h as i32 {
             let inner = SdlRect::new(
-                margin + t as i32,
-                margin + t as i32,
-                key.w.saturating_sub(2 * t as u32).max(1),
-                key.h.saturating_sub(2 * t as u32).max(1),
+                margin + inner_inset as i32,
+                margin + inner_inset as i32,
+                (key.w as f32 - inner_inset * 2.0).max(1.0) as u32,
+                (key.h as f32 - inner_inset * 2.0).max(1.0) as u32,
             );
-            add_rounded_over(&mut cov, w, outer, radii, layer_alpha);
-            subtract_rounded(&mut cov, w, inner, [
-                (radii[0] - t).max(0.0),
-                (radii[1] - t).max(0.0),
-                (radii[2] - t).max(0.0),
-                (radii[3] - t).max(0.0),
-            ]);
+            add_rounded_over(&mut soft, w, inner, inner_radii, 1.0);
+            let radius = (blur / 2.0).round().clamp(1.0, 40.0) as i32;
+            box_blur_f32(&mut soft, w, h, radius);
+            box_blur_f32(&mut soft, w, h, radius);
+        } else if inner_inset > 0.0 && inner_inset as i32 * 2 < key.w as i32 && inner_inset as i32 * 2 < key.h as i32 {
+            let inner = SdlRect::new(
+                margin + inner_inset as i32,
+                margin + inner_inset as i32,
+                (key.w as f32 - inner_inset * 2.0).max(1.0) as u32,
+                (key.h as f32 - inner_inset * 2.0).max(1.0) as u32,
+            );
+            add_rounded_over(&mut soft, w, inner, inner_radii, 1.0);
+        }
+        for (c, s) in cov.iter_mut().zip(soft.iter()) {
+            *c *= 1.0 - s;
+        }
+        for c in cov.iter_mut() {
+            *c *= a;
         }
     } else {
-        // Outset: layered, gradually smaller rounded rects.
-        for i in (0..steps as i32).rev() {
-            let expand = spread + blur * (i as f32 / steps);
-            let sr = SdlRect::new(
-                margin + key.dx - expand as i32,
-                margin + key.dy - expand as i32,
-                (key.w as f32 + expand * 2.0).max(1.0) as u32,
-                (key.h as f32 + expand * 2.0).max(1.0) as u32,
-            );
-            add_rounded_over(
-                &mut cov,
-                w,
-                sr,
-                radii.map(|v| v + expand.max(0.0)),
-                layer_alpha,
-            );
+        // Outset: solid rounded rect (offset by dx/dy, grown by spread),
+        // blurred by the blur radius.
+        let sr = SdlRect::new(
+            margin + key.dx - spread as i32,
+            margin + key.dy - spread as i32,
+            (key.w as f32 + spread * 2.0).max(1.0) as u32,
+            (key.h as f32 + spread * 2.0).max(1.0) as u32,
+        );
+        add_rounded_over(
+            &mut cov,
+            w,
+            sr,
+            radii.map(|v| v + spread.max(0.0)),
+            1.0,
+        );
+        if blur > 0.0 {
+            let radius = (blur / 2.0).round().clamp(1.0, 40.0) as i32;
+            box_blur_f32(&mut cov, w, h, radius);
+            box_blur_f32(&mut cov, w, h, radius);
+        }
+        for c in cov.iter_mut() {
+            *c = (*c * a).clamp(0.0, 1.0);
         }
     }
     // Coverage map -> surface.
@@ -1614,8 +1950,58 @@ fn bake_shadow_surface(key: &ShadowKey) -> Option<(Surface<'static>, i32)> {
             buf[idx + 3] = (c.clamp(0.0, 1.0) * 255.0) as u8;
         }
     });
-    let _ = a;
     Some((surface, margin))
+}
+
+/// Separable box blur over an f32 coverage map (one axis pass).
+fn box_blur_f32(cov: &mut [f32], width: usize, height: usize, radius: i32) {
+    let radius = radius.clamp(0, 64) as usize;
+    if radius == 0 || width == 0 || height == 0 || cov.len() < width * height {
+        return;
+    }
+    let mut temp = cov.to_vec();
+    // Horizontal pass with a sliding window sum.
+    for y in 0..height {
+        let row = y * width;
+        let mut sum: f32 = temp[row..row + radius.min(width)].iter().sum();
+        let mut count = radius.min(width) as f32;
+        for x in 0..width {
+            let lo = x.saturating_sub(radius);
+            let hi = (x + radius).min(width - 1);
+            if x > 0 {
+                let out_idx = lo.wrapping_sub(1);
+                if out_idx < width {
+                    sum -= temp[row + out_idx];
+                    count -= 1.0;
+                }
+                let in_idx = hi;
+                if !temp.is_empty() {
+                    sum += temp[row + in_idx];
+                    count += 1.0;
+                }
+            }
+            let _ = count;
+            let n = (hi - lo + 1) as f32;
+            cov[row + x] = sum / n;
+        }
+    }
+    temp.copy_from_slice(cov);
+    // Vertical pass.
+    for x in 0..width {
+        let mut sum: f32 = (0..radius.min(height)).map(|y| temp[y * width + x]).sum();
+        for y in 0..height {
+            let lo = y.saturating_sub(radius);
+            let hi = (y + radius).min(height - 1);
+            if y > 0 {
+                if lo >= 1 {
+                    sum -= temp[(lo - 1) * width + x];
+                }
+                sum += temp[hi * width + x];
+            }
+            let n = (hi - lo + 1) as f32;
+            cov[y * width + x] = sum / n;
+        }
+    }
 }
 
 /// Composite a rounded rect of uniform alpha onto a coverage map (over).
@@ -2119,10 +2505,24 @@ fn draw_text_run_blur(
     let ink_color = style.color;
     let sdl_color = apply_opacity(style.color, opacity).to_sdl2_color();
     let alpha_mod = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-    // When the line box is taller than the glyphs (e.g. `line-height: 1.7`),
-    // centre the single line in it instead of hugging the top edge.
+    // CSS line boxes: every line of the run occupies one `line-height` slot
+    // and the glyph ink is centred inside its slot. With `line-height: 84px`
+    // on a 12px font the text used to hug the top edge because centring was
+    // capped at 3× the font size.
+    let explicit_line_height = matches!(
+        style.line_height,
+        Length::Px(_) | Length::Em(_) | Length::Percent(_)
+    );
+    let per_line_leading = if explicit_line_height {
+        Some(((line_height - ink_height) / 2.0).max(0.0))
+    } else {
+        None
+    };
+    // When the line box is taller than the glyphs but the run was measured
+    // with `line-height: normal` (form control values, fixed-height single
+    // line boxes), centre the line in the given height instead.
     let line_shaped = box_height > font_size_px && box_height <= font_size_px * 3.0;
-    let half_leading = if lines.len() == 1 && line_shaped {
+    let box_leading = if per_line_leading.is_none() && lines.len() == 1 && line_shaped {
         ((box_height - ink_height) / 2.0).max(0.0)
     } else {
         0.0
@@ -2131,7 +2531,9 @@ fn draw_text_run_blur(
         if line.is_empty() {
             continue;
         }
-        let line_y = y + half_leading + i as f32 * line_height;
+        let line_y = y + per_line_leading.unwrap_or(0.0)
+            + box_leading
+            + i as f32 * line_height;
         let key = if blur > 0.0 {
             TextKey::with_blur(
                 line, style, font_size_px, ink_color, letter_spacing, word_spacing, blur,
@@ -2191,12 +2593,14 @@ fn parse_text_shadow(layer: &str) -> (f32, f32, f32, Color) {
     let mut blur = 0.0;
     let mut color = Color::rgba(0, 0, 0, 0.35);
     let mut lengths = 0;
-    for token in layer.split_whitespace() {
-        if let Some(c) = Color::parse(token) {
+    // Whitespace splitting shatters `rgba(255, 95, 158, 0.75)` into pieces;
+    // keep colour functions whole like the box-shadow path does.
+    for token in split_shadow_tokens(layer) {
+        if let Some(c) = Color::parse(&token) {
             color = c;
             continue;
         }
-        if let Some(length) = Length::parse(token) {
+        if let Some(length) = Length::parse(&token) {
             let px = match length {
                 Length::Px(v) => v,
                 Length::Em(v) => v * 16.0,
@@ -2215,19 +2619,59 @@ fn parse_text_shadow(layer: &str) -> (f32, f32, f32, Color) {
     (dx, dy, blur, color)
 }
 
-/// Blur a text surface's alpha in place (an approximate Gaussian via two
+/// Test hook for the text-shadow blur path.
+#[doc(hidden)]
+pub fn test_blur_surface(surface: &mut Surface<'_>, blur: f32) {
+    blur_surface(surface, blur);
+}
+
+/// Blur an ARGB surface's alpha in place (an approximate Gaussian via two
 /// box-blur passes). Runs once per rasterised shadow layer, not per frame.
+///
+/// SDL surfaces hold *straight* alpha, but blurring the colour channels
+/// alongside alpha dilutes both (the falloff squares: a pixel half covered by
+/// the glyph came out at a quarter of its colour). Premultiplying before the
+/// blur and un-premultiplying after keeps the shadow at the strength browsers
+/// produce, which is what makes the hero glow read at all.
 fn blur_surface(surface: &mut Surface<'_>, blur: f32) {
     let w = surface.width() as usize;
     let h = surface.height() as usize;
     if w == 0 || h == 0 {
         return;
     }
-    let radius = (blur / 2.0).round().clamp(1.0, 24.0) as i32;
+    let radius = (blur / 2.0).round().clamp(1.0, 64.0) as i32;
     surface.with_lock_mut(|buf| {
+        premultiply_rgba(buf);
         box_blur_rgba(buf, w, h, radius);
         box_blur_rgba(buf, w, h, radius);
+        unpremultiply_rgba(buf);
     });
+}
+
+/// Convert ARGB8888 pixels from straight alpha to premultiplied alpha.
+fn premultiply_rgba(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 255 {
+            continue;
+        }
+        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+    }
+}
+
+/// Convert premultiplied ARGB8888 pixels back to straight alpha.
+fn unpremultiply_rgba(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 || a == 255 {
+            continue;
+        }
+        px[0] = (((px[0] as u32 * 255 + a / 2) / a) as u32).min(255) as u8;
+        px[1] = (((px[1] as u32 * 255 + a / 2) / a) as u32).min(255) as u8;
+        px[2] = (((px[2] as u32 * 255 + a / 2) / a) as u32).min(255) as u8;
+    }
 }
 
 /// Paint one underline / overline / strike-through line honouring
@@ -2414,6 +2858,24 @@ fn apply_opacity(color: Color, opacity: f32) -> Color {
     }
 }
 
+/// Map a document title to window-title-safe ASCII (typographic punctuation
+/// becomes its ASCII equivalent, anything else exotic is dropped).
+pub fn ascii_title(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '—' | '–' | '‒' | '―' => out.push('-'),
+            '‘' | '’' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '…' => out.push_str("..."),
+            '·' | '•' => out.push('.'),
+            c if (c as u32) < 128 => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Create an SDL2 window and canvas (with render targets enabled for
 /// transform/opacity compositing).
 pub fn create_window(
@@ -2422,6 +2884,11 @@ pub fn create_window(
     width: u32,
     height: u32,
 ) -> Result<Canvas<Window>, String> {
+    // Some SDL2 builds/window managers surface non-ASCII titles mojibaked
+    // (`—` stored as UTF-8 but shown as `â€“`). Transliterate the window
+    // title to ASCII; the page itself still renders full Unicode text.
+    let title = ascii_title(title);
+    let title = title.as_str();
     let video = sdl_context.video()?;
     let make_window = || -> Result<Window, String> {
         video
@@ -2566,7 +3033,17 @@ fn apply_filter_buffer(buffer: &mut [u8], width: usize, height: usize, filter: &
     for func in parse_filter_functions(filter) {
         let amount = func.args.first().copied().unwrap_or(1.0);
         match func.name.as_str() {
-            "blur" => box_blur_rgba(buffer, width, height, amount.max(0.0) as i32),
+            "blur" => {
+                // Premultiplied blur keeps semi-transparent edges from
+                // producing dark halos (the same straight-alpha issue the
+                // text-shadow blur had).
+                premultiply_rgba(buffer);
+                let blur = amount.max(0.0);
+                let radius = (blur / 2.0).round().clamp(1.0, 64.0) as i32;
+                box_blur_rgba(buffer, width, height, radius);
+                box_blur_rgba(buffer, width, height, radius);
+                unpremultiply_rgba(buffer);
+            }
             "brightness" => {
                 let k = amount.max(0.0);
                 for px in buffer.chunks_exact_mut(4) {

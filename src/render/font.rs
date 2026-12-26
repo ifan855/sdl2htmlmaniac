@@ -754,6 +754,15 @@ impl<'a> TextOptions<'a> {
     }
 }
 
+/// Test access to the global font manager.
+#[doc(hidden)]
+pub fn test_lock_manager() -> std::sync::MutexGuard<'static, FontManager> {
+    match global_manager().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// Process-wide font manager, shared by the layout estimator and renderer.
 fn global_manager() -> &'static Mutex<FontManager> {
     static MANAGER: OnceLock<Mutex<FontManager>> = OnceLock::new();

@@ -332,7 +332,28 @@ fn flush_line(flow: &mut Flow) {
         }
     }
 
-    let pieces: Vec<Piece> = flow.line.drain(..).collect();
+    let mut pieces: Vec<Piece> = flow.line.drain(..).collect();
+    // Collapsible trailing whitespace never paints and never creates a line
+    // box: a space between `</label>` and a wrapped `<input>` used to spill
+    // onto its own strut-height line, padding every field and pushing the
+    // last one out of its container. Browsers drop it.
+    while matches!(pieces.last(), Some(Piece::Text(t)) if t.chars().all(char::is_whitespace)) {
+        pieces.pop();
+    }
+    if let Some(Piece::Text(t)) = pieces.last_mut() {
+        let trimmed = t.trim_end().to_string();
+        if trimmed.len() != t.len() {
+            *t = trimmed;
+        }
+    }
+    if pieces.is_empty() {
+        flow.line_width = 0.0;
+        flow.line_height = super::line_height_px(
+            flow.parent_style,
+            parent_font_px(flow.parent_style, flow.ctx, flow.content_rect.width()),
+        );
+        return;
+    }
     let line_box_width = flow.content_rect.width();
     // Every piece occupies its full margin box in the line: the outer width
     // drives alignment, and the margins themselves are paid when the piece is
@@ -626,6 +647,11 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
     let parent_font_px = parent_font_px(flow.parent_style, flow.ctx, flow.content_rect.width());
     let opts = text_options(flow.parent_style, parent_font_px, flow.content_rect.width(), flow.ctx);
     let pre = flow.parent_style.white_space.contains("pre");
+    // `white-space: nowrap` (and `pre`) never wrap: the inline flow packs the
+    // whole run into one line that the container clips. `<marquee>` relies on
+    // this — its content used to wrap at the marquee's width instead of
+    // scrolling as a single line.
+    let no_wrap = flow.parent_style.white_space == "nowrap" || pre;
 
     for node in nodes {
         match &node.data {
@@ -647,11 +673,12 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                         }
                     }
                     let w = font_sys::measure_line(&token, &opts);
-                    let breakable = flow.parent_style.word_break != "normal"
-                        || matches!(
-                            flow.parent_style.overflow_wrap.as_str(),
-                            "anywhere" | "break-word"
-                        );
+                    let breakable = !no_wrap
+                        && (flow.parent_style.word_break != "normal"
+                            || matches!(
+                                flow.parent_style.overflow_wrap.as_str(),
+                                "anywhere" | "break-word"
+                            ));
                     if breakable && w > flow.line_limit() && !token.trim().is_empty() {
                         for chunk in break_long_token(&token, &opts, flow.line_limit()) {
                             let chunk_width = font_sys::measure_line(&chunk, &opts);
@@ -668,7 +695,7 @@ fn process_children(nodes: &[Handle], flow: &mut Flow) {
                         }
                         continue;
                     }
-                    if flow.line_width + w > flow.line_limit() && !flow.line.is_empty() {
+                    if !no_wrap && flow.line_width + w > flow.line_limit() && !flow.line.is_empty() {
                         // Drop trailing whitespace before wrapping.
                         if let Some(Piece::Text(t)) = flow.line.last_mut() {
                             let trimmed = t.trim_end().to_string();

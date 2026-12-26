@@ -1068,6 +1068,59 @@ pub(crate) fn columnize(
             column_start = rel_top;
             column_bottom = 0.0;
         }
+        // A paragraph that runs past the column break is fragmented at a line
+        // boundary the way browsers fragment inline content: lines that fit
+        // stay in this column, the rest continue at the top of the next one.
+        // (The engine used to keep every block whole, so a three-paragraph
+        // flow balanced into whole paragraphs instead of split lines.)
+        if col + 1 < multicol.count
+            && rel_bottom - column_start > target
+            && rel_top <= column_start + target
+            && child.children.len() > 1
+            && child.children.iter().all(|c| c.anonymous && c.text_run.is_some())
+        {
+            let remaining = (target - (rel_top - column_start)).max(0.0);
+            let mut fit = 0usize;
+            let mut used = 0.0f32;
+            for line in &child.children {
+                if used + line.rect.height() > remaining + 0.5 {
+                    break;
+                }
+                used += line.rect.height();
+                fit += 1;
+            }
+            if fit > 0 && fit < child.children.len() {
+                let col_x = content.origin.x + (col + 1) as f32 * (multicol.width + multicol.gap);
+                for (j, line) in child.children.iter_mut().enumerate() {
+                    if j < fit {
+                        // This line stays in the current column at its slot.
+                        let new_y = content.origin.y + (rel_top - column_start)
+                            + (line.rect.origin.y - child.rect.origin.y);
+                        move_box_to(line, line.rect.origin.x, new_y);
+                    } else {
+                        // Continuation lines start at the top of the next
+                        // column, keeping their in-paragraph order.
+                        let offset_in_block = line.rect.origin.y - child.rect.origin.y;
+                        move_box_to(
+                            line,
+                            col_x,
+                            content.origin.y + (offset_in_block - used).max(0.0),
+                        );
+                    }
+                }
+                // The block's own rect covers the part that stayed behind.
+                child.rect.size.height = used.max(1.0);
+                column_bottom = column_bottom.max(used);
+                // The next column continues at the rel position of the first
+                // continuation line, so following blocks stack below it.
+                tallest = tallest.max(column_bottom);
+                col += 1;
+                column_start = rel_top + used;
+                column_bottom = (child.children.len() - fit) as f32
+                    * child.children[0].rect.height().max(1.0);
+                continue;
+            }
+        }
         let new_x = content.origin.x + col as f32 * (multicol.width + multicol.gap);
         let new_y = content.origin.y + (rel_top - column_start);
         move_box_to(child, new_x, new_y);
@@ -1172,21 +1225,40 @@ pub(crate) fn layout_element_box(
     };
 
     if apply_css_size {
+        // Percentages on inline-level boxes resolve against the width the
+        // inline flow offers (`inline_available_width`), not the zero-size
+        // rect the caller passes for shrink-to-fit measurement — a form
+        // control with `width: 100%` used to collapse to zero width.
+        let pct_base = inline_available_width.unwrap_or(available_w);
+        let width_base = match &style.width {
+            Length::Percent(_) => pct_base,
+            _ => available_w,
+        };
         let mut width = match &style.width {
             Length::Auto | Length::None => available_w,
             l => {
-                let resolved = resolve(l.clone(), font_px, ctx, available_w);
+                let resolved = resolve(l.clone(), font_px, ctx, width_base);
                 match style.box_sizing {
                     BoxSizing::ContentBox => resolved + box_sizing_w,
                     BoxSizing::BorderBox => resolved,
                 }
             }
         };
+        let limit_base = if matches!(style.max_width, Length::Percent(_)) {
+            pct_base
+        } else {
+            available_w
+        };
         if !matches!(style.max_width, Length::None) {
-            width = width.min(resolve(style.max_width.clone(), font_px, ctx, available_w));
+            width = width.min(resolve(style.max_width.clone(), font_px, ctx, limit_base));
         }
+        let min_base = if matches!(style.min_width, Length::Percent(_)) {
+            pct_base
+        } else {
+            available_w
+        };
         if !matches!(style.min_width, Length::Auto | Length::None) {
-            width = width.max(resolve(style.min_width.clone(), font_px, ctx, available_w));
+            width = width.max(resolve(style.min_width.clone(), font_px, ctx, min_base));
         }
         rect.size.width = width.max(0.0);
     }
@@ -1269,6 +1341,47 @@ pub(crate) fn layout_element_box(
     b.children = layout_children(
         element, content, ctx, stylesheets, &b.style, &b.variables, child_abspos, shrink_to_fit,
     );
+
+    // <fieldset>: the <legend> straddles the top border the way browsers
+    // render it — half above the border line, half inside the padding area —
+    // instead of floating over the first field. Content starts below the
+    // legend's lower edge when the padding cannot hold it.
+    if html::tag_name(element).as_deref() == Some("fieldset")
+        && b
+            .children
+            .iter()
+            .any(|c| html::tag_name(&c.element).as_deref() == Some("legend"))
+    {
+        let field_border_top = resolve(
+            style.border_width.top.clone(),
+            font_px,
+            ctx,
+            rect.width(),
+        );
+        let content_top = content.origin.y;
+        let mut legend_index = None;
+        let mut legend_bottom = content_top;
+        for (i, child) in b.children.iter().enumerate() {
+            if html::tag_name(&child.element).as_deref() == Some("legend") {
+                let target_y = b.rect.origin.y + field_border_top - child.rect.height() / 2.0;
+                legend_bottom = target_y + child.rect.height();
+                legend_index = Some((i, target_y));
+                break;
+            }
+        }
+        if let Some((i, target_y)) = legend_index {
+            let mut legend = &mut b.children[i];
+            move_box_to(legend, content.origin.x, target_y);
+            // Push every following child below the legend when the top
+            // padding cannot hold the legend's lower half.
+            let overlap = legend_bottom + 4.0 - content_top;
+            if overlap > 0.0 {
+                for child in b.children.iter_mut().skip(i + 1) {
+                    translate_box(child, 0.0, overlap);
+                }
+            }
+        }
+    }
 
     if auto_height {
         let bottom = b.children.iter().map(|c| c.rect.max_y()).fold(content.origin.y, f32::max);
@@ -1791,10 +1904,17 @@ fn layout_flex_container(
         // defers to the main size property; only when both are auto does the
         // content size apply. (The engine previously ignored flex-basis
         // entirely, which broke `flex: 1` — basis 0 — and every explicit
-        // basis value.)
+        // basis value.) The content-based base is the box's *outer* main
+        // size: text content plus horizontal padding and border, which the
+        // engine used to leave off (an auto-width pill button ended up
+        // exactly one text wide, with its padding eating into the glyphs).
+        let pad_l = resolve(style.padding.left.clone(), item_font_px, ctx, main_container);
+        let pad_r = resolve(style.padding.right.clone(), item_font_px, ctx, main_container);
+        let bor_l = resolve(style.border_width.left.clone(), item_font_px, ctx, main_container);
+        let bor_r = resolve(style.border_width.right.clone(), item_font_px, ctx, main_container);
         let content_main = if is_row {
             if text_main_width > 0.0 {
-                text_main_width.min(container_width)
+                (text_main_width + pad_l + pad_r + bor_l + bor_r).min(container_width)
             } else {
                 0.0
             }
@@ -2111,6 +2231,53 @@ fn layout_flex_container(
     boxes
 }
 
+/// Measure a grid item's real border-box height with a throwaway layout at
+/// `width` (height auto). More expensive than the text-metric estimate, but
+/// it sees nested blocks, form controls and replaced content the estimate
+/// cannot.
+#[allow(clippy::too_many_arguments)]
+fn probe_item_height(
+    element: &Handle,
+    style: &ComputedStyle,
+    vars: &CssVariables,
+    ctx: &LayoutContext,
+    stylesheets: &[StyleSheet],
+    width: f32,
+    abspos_containing: PixelRect,
+    list_index: usize,
+) -> f32 {
+    // Replaced elements and text-only boxes have cheap, exact estimates.
+    if crate::layout::replaced::replaced_content(element, style, ctx).is_none() {
+        let has_block_descendants = html::find_all(element, &|h| {
+            let tag = html::tag_name(h).unwrap_or_default();
+            !matches!(
+                tag.as_str(),
+                "span" | "a" | "b" | "strong" | "i" | "em" | "code" | "small" | "br" | "img"
+                    | "svg" | "label" | "option" | "kbd" | "mark" | "del" | "ins" | "sub"
+                    | "sup" | "u" | "s" | "var" | "samp" | "tt" | "bdi" | "bdo" | "wbr"
+            ) && html::is_element(h)
+        })
+        .len()
+            > 1;
+        if !has_block_descendants {
+            return estimated_border_height(element, style, vars, ctx, stylesheets, width);
+        }
+    }
+    let probe = layout_element_box(
+        element,
+        style.clone(),
+        vars.clone(),
+        Rect::new(PixelPoint::new(0.0, 0.0), PixelSize::new(width, 0.0)),
+        ctx,
+        stylesheets,
+        abspos_containing,
+        list_index,
+        true,
+        None,
+    );
+    probe.rect.height()
+}
+
 /// CSS Grid layout.
 fn layout_grid_container(
     children: Vec<Handle>,
@@ -2290,7 +2457,11 @@ fn layout_grid_container(
     let mut row_sizes: Vec<f32> = Vec::with_capacity(row_track_count);
     for (row_idx, track) in rows.iter().enumerate() {
         if matches!(track, GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent) {
-            // Content-sized row: tallest item that starts in this row.
+            // Content-sized row: tallest item that starts in this row. Items
+            // are probed with a throwaway layout at the row's width — the old
+            // text-metric estimate could not see nested blocks, so a fieldset
+            // full of form fields ended up shorter than its own content and
+            // the last row spilled past the container edge.
             let mut size = 0.0f32;
             for (item_idx, placement) in placements.iter().enumerate() {
                 if placement.row != Some(row_idx) {
@@ -2299,7 +2470,7 @@ fn layout_grid_container(
                 let (element, style, vars) = &visible[item_idx];
                 let col = placement.col.unwrap_or(0);
                 let width = span_size(&col_sizes, col, placement.col_span.max(1), col_gap);
-                let h = estimated_border_height(element, style, vars, ctx, stylesheets, width);
+                let h = probe_item_height(element, style, vars, ctx, stylesheets, width, abspos_containing, item_idx);
                 size = size.max(h);
             }
             row_sizes.push(size);
@@ -2325,7 +2496,7 @@ fn layout_grid_container(
             let (element, style, vars) = &visible[item_idx];
             let col = placement.col.unwrap_or(0);
             let width = span_size(&col_sizes, col, placement.col_span.max(1), col_gap);
-            let h = estimated_border_height(element, style, vars, ctx, stylesheets, width);
+            let h = probe_item_height(element, style, vars, ctx, stylesheets, width, abspos_containing, item_idx);
             let span = placement.row_span.max(1) as f32;
             *size = (*size).max(h / span);
         }

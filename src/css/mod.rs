@@ -1509,8 +1509,18 @@ fn apply_declaration(
         }
         "background" => {
             let str_val = declaration_to_string(value);
-            // Parse color, url(...), gradient, size/position/repeat tokens.
+            // The shorthand RESETS every background sub-property first (CSS
+            // spec §8): `background: transparent` on a `.ghost` button must
+            // clear the gradient a `button` rule painted, not just set a
+            // colour under the existing image.
+            style.background_image = None;
+            style.background_color = Color::TRANSPARENT;
+            style.background_size = BackgroundSize::default();
+            style.background_repeat = "repeat".to_string();
             for token in split_background_tokens(&str_val) {
+                if token.eq_ignore_ascii_case("none") {
+                    continue;
+                }
                 if let Some(c) = Color::parse(&token) {
                     style.background_color = c;
                 } else if token.starts_with("url(") || token.contains("gradient(") {
@@ -1960,31 +1970,15 @@ fn apply_declaration(
             }
         }
         "grid-column" => {
-            if let Some(s) = value.as_string() {
-                style.grid_column = s.to_string();
-            }
+            // `span 2` parses as a keyword + number, not a string; render the
+            // whole declaration value so placement sees "span 2".
+            style.grid_column = declaration_to_string(value);
         }
         "grid-row" => {
-            if let Some(s) = value.as_string() {
-                style.grid_row = s.to_string();
-            } else if let DeclarationValue::List(items) = value {
-                style.grid_row = items
-                    .iter()
-                    .map(declaration_to_string)
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-            }
+            style.grid_row = declaration_to_string(value);
         }
         "grid-area" => {
-            if let Some(s) = value.as_string() {
-                style.grid_area = s.to_string();
-            } else if let DeclarationValue::List(items) = value {
-                style.grid_area = items
-                    .iter()
-                    .map(declaration_to_string)
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-            }
+            style.grid_area = declaration_to_string(value);
         }
         "grid-template-areas" => {
             if let Some(s) = value.as_string() {
@@ -2227,8 +2221,13 @@ fn apply_declaration(
         "transform" => {
             if let DeclarationValue::Transform(t) = value {
                 style.transform = t.clone();
-            } else if let Some(s) = value.as_string() {
-                if let Some(t) = Transform::parse(s) {
+            } else {
+                // `none`, keyword forms and anything the value parser turned
+                // into `Length::None` must still reset the transform (the
+                // paint-override path restores base values this way — a stuck
+                // hover lift used to survive because "none" was ignored).
+                let text = declaration_to_string(value);
+                if let Some(t) = Transform::parse(&text) {
                     style.transform = t;
                 }
             }
@@ -3331,6 +3330,7 @@ pub fn computed_style_to_map(style: &ComputedStyle) -> HashMap<String, String> {
         "z-index",
         "transform",
         "box-shadow",
+        "text-shadow",
         "border-radius",
     ];
     let mut map = HashMap::new();
@@ -3686,7 +3686,7 @@ pub fn ua_stylesheet() -> &'static str {
     mark { background-color: yellow; color: black; }
     ins { text-decoration: underline; }
     del, s, strike { text-decoration: line-through; }
-    legend { padding: 0 2px; }
+    legend { display: block; padding: 0 2px; }
     fieldset { border: 2px solid #c0c0c0; padding: 8px; margin: 4px 2px; }
     dialog { border: 2px solid #808080; background-color: white; padding: 12px; }
     summary { display: list-item; font-weight: bold; }
@@ -3735,7 +3735,6 @@ pub fn ua_stylesheet() -> &'static str {
     rt { font-size: 0.75em; }
     rp { display: none; }
     figcaption { display: block; }
-    fieldset > legend { float: left; }
     bdo { unicode-bidi: bidi-override; }
     input[type="hidden"] { display: none; }
     input[type="checkbox"], input[type="radio"] {
