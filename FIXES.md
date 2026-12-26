@@ -26,14 +26,21 @@ rendering items; commit `a9f39ca` covers Android.
 | Symptom | Root cause | Fix |
 |---|---|---|
 | **Crash on launch with nothing shown** | The Java side was a 58-line stub: a `native void nativeInit()` called SDL video init on the UI thread with none of SDL's Java surface/input/audio glue, and the cdylib exported **no `SDL_main`** — SDL aborted before drawing anything | Stock SDL 2.32.4 Java glue (SDLActivity, SDLSurface, SDLAudioManager, SDLControllerManager, HIDDevice*) with `getLibraries()` loading `libsdl2htmlmaniac.so`; the cdylib now exports `SDL_main` and runs the full `App` runtime on SDL's own thread |
-| **Always launched in landscape** | `android:screenOrientation="sensorLandscape"` | Removed — the system picks the orientation (portrait on phones) |
-| Fonts | Android font locations not searched; generic families unmapped | `/system/fonts` + `/product/fonts` searched; `sans-serif` → Roboto, `serif` → NotoSerif, `monospace` → DroidSansMono |
-| Interaction | No touch runtime wired to the real engine | Tap = hover + press + release (links, checkboxes, radios, `<select>`, `details` activate); drag scrolls and cancels the click; `:active`/`:hover` transitions run; text fields open the soft keyboard; back closes it or exits |
+| **Still crashed right after launch (glue/natives mismatch)** | The Java glue ships SDL 2.32.4's `SDLAudioManager`, which registers an `AudioDeviceCallback` during `SDL.setContext()` at startup; the callback fires immediately and calls the JNI natives `addAudioDevice`/`removeAudioDevice`. The `sdl2 = 0.38` crate bundles **SDL 2.26.4**, which does not register those methods (they were added in SDL 2.28) → `java.lang.UnsatisfiedLinkError` seconds after launch | Upgraded to `sdl2 = 0.39`, which bundles SDL **2.32.10** — the same 2.32 family as the Java glue. The full JNI surface (every `native…`/`onNative…` method the glue declares) is registered again. Verified end-to-end: the cdylib exports `SDL_main`, needs only `libSDL2.so`, and `gradle assembleDebug` produces an APK containing `lib/<abi>/libSDL2.so` + `libsdl2htmlmaniac.so` + the glue dex |
+| **Touch coordinates stale after rotation** | Finger events converted normalised 0–1 coordinates with the viewport size captured once at startup | Finger → pixel conversion reads the *current* viewport; resize/rotation re-queries the logical size and device pixel ratio |
+
+## This round — animation, sharpness, rounded tables
+
+| # | Symptom | Root cause | Fix |
+|---|---|---|---|
+| 1 | "Transform on hover" transformed but **did not animate** — it snapped halfway through the transition | The engine serialises a uniform `scale(1.015)` as the two-argument `scale(1.015, 1.015)`; the transition interpolator split function arguments on whitespace only, so `"1, 1"` stayed one token, numeric parsing failed, and `none → translateY(-7px) scale(1.015, 1.015)` fell back to "swap at 50%" | Function arguments are now split on commas and whitespace and interpolated pairwise (`interpolate_fn_args`), with CSS argument padding (`scale(x)` ≡ `scale(x, x)`, `translate(x)` ≡ `translate(x, 0)`, `skew(x)` ≡ `skew(x, 0)`). Regression tests: `interpolate_none_to_two_arg_scale`, `interpolate_arg_count_padding`, `hover_lift_transition_interpolates_forward_and_back` |
+| 2 | UI looked soft/jagged next to a browser | (a) Rounded-rect fill masks and border rings were hard 0/255 coverage — every corner was a stair-step; (b) no HiDPI awareness: on scaled Wayland/macOS/Windows setups the OS stretched the 1× window | Both coverage surfaces are antialiased (4×4 per-pixel supersampling of the rounded-rect distance) and rasterised at device resolution; the window is created with `SDL_WINDOW_ALLOW_HIGHDPI` and the renderer scales drawing by the device pixel ratio (`render::apply_device_pixel_ratio`), with glyphs rasterised at `font-size × dpr` and blitted 1:1 — text is as sharp as a browser's on any display scale |
+| 3 | Table corners did not render properly with `border-radius` — square header/cell corners painted over the rounded corner | SDL can only clip rectangles: descendants of a rounded box were clipped (at best) to the padding-box *rectangle*, so `.table-wrap { border-radius: 14px; overflow: hidden }` and radius'd tables showed square corners covering the curve | Boxes with radii that clip content (`overflow: hidden/scroll/auto`, or tables — browsers clip cells at the table's rounded corners) render their children into an offscreen target and mask it with the rounded padding-box coverage (inner radius reduced by the border widths, per CSS Backgrounds §5.5), then composite it over the painted background/border |
 
 ## Verification
 
 ```sh
-cargo test                       # 81 tests, incl. the stuck-hover regressions
+cargo test                       # 84 tests, incl. the stuck-hover and transform-transition regressions
 cargo build --release --bins     # desktop
 ./build-android.sh               # APK (CI does the same with cargo-ndk)
 ```

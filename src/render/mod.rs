@@ -66,6 +66,12 @@ impl<'a> Renderer<'a> {
         self.canvas.present();
     }
 
+    /// Re-apply the device pixel ratio after a window resize / display change
+    /// (see [`apply_device_pixel_ratio`]). Returns the logical size and dpr.
+    pub fn sync_device_pixel_ratio(&mut self) -> Result<(u32, u32, f32), String> {
+        apply_device_pixel_ratio(&mut self.canvas)
+    }
+
     /// Paint a frame without presenting it.
     ///
     /// `--screenshot` reads the backbuffer right after this: presenting first
@@ -508,6 +514,50 @@ fn render_box(
         || !style.mask_image.trim().is_empty();
     let has_blend = !style.mix_blend_mode.trim().is_empty()
         && !style.mix_blend_mode.eq_ignore_ascii_case("normal");
+
+    // Border-radius + clipping content (overflow hidden/scroll/auto, or a
+    // table, which browsers clip at its rounded corners): descendants' square
+    // backgrounds must not paint over the rounded corner. SDL can only clip
+    // rectangles, so the children are rendered into an offscreen target and
+    // masked with the rounded padding-box coverage (like a browser's rounded
+    // overflow clip). Without this, a `.table-wrap { border-radius: 14px;
+    // overflow: hidden }` shows square header corners poking past the curve.
+    let overflow_hidden = matches!(
+        style.overflow,
+        Overflow::Hidden | Overflow::Scroll | Overflow::Auto
+    ) || matches!(
+        style.overflow_x,
+        Overflow::Hidden | Overflow::Scroll | Overflow::Auto
+    )
+        || matches!(
+            style.overflow_y,
+            Overflow::Hidden | Overflow::Scroll | Overflow::Auto
+        );
+    let is_table = matches!(
+        style.display,
+        Display::Table | Display::InlineTable
+    );
+    let rect = layout_box.rect;
+    let font_px_clip = layout_box.font_px(ctx);
+    let clip_radii = border_radii(style, font_px_clip, ctx, rect.width(), rect.height());
+    let needs_rounded_clip =
+        !layout_box.children.is_empty()
+            && any_positive(clip_radii)
+            && (overflow_hidden || is_table);
+    if needs_rounded_clip && !has_transform && opacity >= 0.999 && !has_effects && !has_blend {
+        // The box's own background/border/shadows first (rounded already),
+        // then the children composited through the rounded clip on top.
+        render_box_flat(
+            canvas, textures, gpu, fonts, text_cache, layout_box, ctx, ox, oy, scroll_y, true,
+        );
+        if render_children_rounded_clipped(
+            canvas, textures, gpu, fonts, text_cache, layout_box, ctx, ox, oy, scroll_y,
+            clip_radii,
+        ) {
+            return;
+        }
+    }
+
     if has_transform || opacity < 0.999 || has_effects || has_blend {
         if canvas.render_target_supported() {
             let rect = layout_box.rect;
@@ -563,7 +613,7 @@ fn render_box(
                     tc.set_blend_mode(BlendMode::Blend);
                     render_box_flat(
                         tc, textures, gpu, fonts, text_cache, layout_box, ctx, local_ox, local_oy,
-                        scroll_y,
+                        scroll_y, false,
                     );
                     // Video or marquee content inside the subtree changes every
                     // frame; its composite must not be served from cache.
@@ -645,8 +695,170 @@ fn render_box(
     }
 
     render_box_flat(
-        canvas, textures, gpu, fonts, text_cache, layout_box, ctx, ox, oy, scroll_y,
+        canvas, textures, gpu, fonts, text_cache, layout_box, ctx, ox, oy, scroll_y, false,
     );
+}
+
+/// Render the children of `layout_box` clipped to its rounded padding box
+/// (the browser's rounded overflow clip), then blit the result over the
+/// already-painted background/border of the box on the main canvas.
+///
+/// This is what makes `border-radius` on tables and on `overflow: hidden`
+/// wrappers behave like a browser: square cell/background corners at the
+/// corners are cut off along the curve instead of painting over the rounded
+/// border. Returns false when render targets are unavailable, in which case
+/// the caller falls back to the normal rectangular clipping.
+#[allow(clippy::too_many_arguments)]
+fn render_children_rounded_clipped(
+    canvas: &mut Canvas<Window>,
+    textures: &TextureCreator<WindowContext>,
+    gpu: &mut GpuCache,
+    fonts: &mut FontManager,
+    text_cache: &mut TextCache,
+    layout_box: &LayoutBox,
+    ctx: &LayoutContext,
+    ox: f32,
+    oy: f32,
+    scroll_y: f32,
+    radii: [f32; 4],
+) -> bool {
+    let style = &layout_box.style;
+    let rect = layout_box.rect;
+    let w = rect.width().ceil().max(1.0) as u32;
+    let h = rect.height().ceil().max(1.0) as u32;
+    if !canvas.render_target_supported() {
+        return false;
+    }
+    let font_px = layout_box.font_px(ctx);
+    // Browsers clip the content of a rounded box to the padding box, with
+    // the inner radius reduced by the border widths (CSS backgrounds §5.5).
+    let bw = [
+        resolve_len(style.border_width.top.clone(), font_px, ctx, rect.width()),
+        resolve_len(style.border_width.right.clone(), font_px, ctx, rect.width()),
+        resolve_len(style.border_width.bottom.clone(), font_px, ctx, rect.width()),
+        resolve_len(style.border_width.left.clone(), font_px, ctx, rect.width()),
+    ];
+    let inset = rect.width().min(rect.height()) / 2.0;
+    let clip_rect = SdlRect::new(
+        (bw[3].round()) as i32,
+        (bw[0].round()) as i32,
+        ((rect.width() - bw[3] - bw[1]).max(0.0)) as u32,
+        ((rect.height() - bw[0] - bw[2]).max(0.0)) as u32,
+    );
+    let clip_radii = [
+        (radii[0] - bw[0].max(bw[3])).max(0.0).min(inset),
+        (radii[1] - bw[0].max(bw[1])).max(0.0).min(inset),
+        (radii[2] - bw[2].max(bw[1])).max(0.0).min(inset),
+        (radii[3] - bw[2].max(bw[3])).max(0.0).min(inset),
+    ];
+
+    let mut target = match textures.create_texture_target(PixelFormatEnum::ARGB8888, w, h) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    // Same child translation as the normal pass: inner scroll offset and the
+    // live `<marquee>` animation.
+    let (mq_dx, mq_dy) = layout_box
+        .marquee
+        .as_ref()
+        .map(|m| crate::layout::marquee_offset(m, std::time::Instant::now()))
+        .unwrap_or((0.0, 0.0));
+    let local_ox = -rect.origin.x + mq_dx;
+    let local_oy = -rect.origin.y - layout_box.scroll_top + mq_dy;
+    let mut captured: Option<Vec<u8>> = None;
+    let ok = canvas
+        .with_texture_canvas(&mut target, |tc| {
+            tc.set_draw_color(SdlColor::RGBA(0, 0, 0, 0));
+            tc.clear();
+            tc.set_blend_mode(BlendMode::Blend);
+            // Children in the box's local coordinate space, z-index ordered
+            // exactly like the normal child pass.
+            let mut children: Vec<&LayoutBox> = layout_box.children.iter().collect();
+            children.sort_by_key(|c| c.style.z_index);
+            for child in &children {
+                if child.style.z_index < 0 {
+                    render_box(
+                        tc, textures, gpu, fonts, text_cache, child, ctx,
+                        local_ox, local_oy, scroll_y,
+                    );
+                }
+            }
+            for child in &children {
+                if child.style.z_index >= 0 {
+                    render_box(
+                        tc, textures, gpu, fonts, text_cache, child, ctx,
+                        local_ox, local_oy, scroll_y,
+                    );
+                }
+            }
+            if let Ok(buffer) = tc.read_pixels(
+                Some(SdlRect::new(0, 0, w, h)),
+                PixelFormatEnum::ABGR8888,
+            ) {
+                captured = Some(buffer);
+            }
+        })
+        .is_ok();
+    if !ok {
+        return false;
+    }
+    let Some(mut buffer) = captured else {
+        return false;
+    };
+    apply_rounded_clip_mask(&mut buffer, w as usize, h as usize, clip_rect, clip_radii);
+    let Ok(mut processed) = textures.create_texture_static(PixelFormatEnum::ABGR8888, w, h) else {
+        return false;
+    };
+    if processed.update(None, &buffer, w as usize * 4).is_err() {
+        return false;
+    }
+    processed.set_blend_mode(BlendMode::Blend);
+    let _ = canvas.copy(
+        &processed,
+        None,
+        SdlRect::new(
+            (rect.origin.x + ox) as i32,
+            (rect.origin.y + oy) as i32,
+            w,
+            h,
+        ),
+    );
+    true
+}
+
+/// Multiply the alpha of every pixel outside the rounded clip rect by zero
+/// (straight-alpha buffer: RGB stays, alpha carries the coverage).
+fn apply_rounded_clip_mask(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    clip: SdlRect,
+    radii: [f32; 4],
+) {
+    let rect = (
+        clip.x() as f32,
+        clip.y() as f32,
+        clip.width() as f32,
+        clip.height() as f32,
+    );
+    for y in 0..height {
+        for x in 0..width {
+            let cov = rounded_rect_coverage(
+                x as f32,
+                y as f32,
+                rect,
+                radii,
+                SAMPLES_PER_PIXEL_EDGE,
+            );
+            if cov >= 1.0 {
+                continue;
+            }
+            let idx = (y * width + x) * 4 + 3;
+            if idx < buffer.len() {
+                buffer[idx] = (buffer[idx] as f32 * cov) as u8;
+            }
+        }
+    }
 }
 
 /// Blit an offscreen composite (`filter`/`clip-path`/`mask` or the raw
@@ -702,6 +914,7 @@ fn render_box_flat(
     ox: f32,
     oy: f32,
     scroll_y: f32,
+    skip_children: bool,
 ) {
     let style = &layout_box.style;
     let opacity = style.opacity.clamp(0.0, 1.0);
@@ -924,26 +1137,28 @@ fn render_box_flat(
     let child_oy = oy - layout_box.scroll_top + mq_dy;
     let clip = clip_rect_for_style(style, sdl_rect, ctx, font_px, layout_box);
     let previous_clip = canvas.clip_rect();
-    if let Some(clip) = clip {
-        canvas.set_clip_rect(clip);
-    }
-    for child in &children {
-        if child.style.z_index < 0 {
-            render_box(
-                canvas, textures, gpu, fonts, text_cache, child, ctx, child_ox, child_oy,
-                scroll_y,
-            );
+    if !skip_children {
+        if let Some(clip) = clip {
+            canvas.set_clip_rect(clip);
         }
-    }
-    for child in &children {
-        if child.style.z_index >= 0 {
-            render_box(
-                canvas, textures, gpu, fonts, text_cache, child, ctx, child_ox, child_oy,
-                scroll_y,
-            );
+        for child in &children {
+            if child.style.z_index < 0 {
+                render_box(
+                    canvas, textures, gpu, fonts, text_cache, child, ctx, child_ox, child_oy,
+                    scroll_y,
+                );
+            }
         }
+        for child in &children {
+            if child.style.z_index >= 0 {
+                render_box(
+                    canvas, textures, gpu, fonts, text_cache, child, ctx, child_ox, child_oy,
+                    scroll_y,
+                );
+            }
+        }
+        canvas.set_clip_rect(previous_clip);
     }
-    canvas.set_clip_rect(previous_clip);
 }
 
 /// Corner radii [top-left, top-right, bottom-right, bottom-left] in pixels.
@@ -1015,24 +1230,30 @@ fn fill_rounded(
     rect: SdlRect,
     radii: [f32; 4],
     color: SdlColor,
+    dpr: f32,
 ) {
     if rect.width() == 0 || rect.height() == 0 {
         return;
     }
+    let dpr = dpr.max(1.0);
     if !any_positive(radii) {
         // Square corners: a plain GPU rect fill is all it takes.
         canvas.set_draw_color(color);
         let _ = canvas.fill_rect(rect);
         return;
     }
+    // The coverage mask is rasterised at device resolution and blitted at
+    // the logical rect: with the renderer scaled by dpr the device dest size
+    // equals the texture size, so the antialiased curve lands 1:1 on screen
+    // instead of being stretched (which is what made corners look soft).
     let key = MaskKey {
-        w: rect.width().max(1),
-        h: rect.height().max(1),
+        w: (rect.width() as f32 * dpr).round().max(1.0) as u32,
+        h: (rect.height() as f32 * dpr).round().max(1.0) as u32,
         r: [
-            radii[0] as u32,
-            radii[1] as u32,
-            radii[2] as u32,
-            radii[3] as u32,
+            (radii[0] * dpr).round().max(0.0) as u32,
+            (radii[1] * dpr).round().max(0.0) as u32,
+            (radii[2] * dpr).round().max(0.0) as u32,
+            (radii[3] * dpr).round().max(0.0) as u32,
         ],
     };
     // White rounded-rect coverage mask, rendered once and reused for every
@@ -1062,28 +1283,107 @@ fn fill_rounded(
 }
 
 /// Build the rounded-rect coverage mask as a white-on-transparent surface.
+///
+/// Corners are antialiased with 4×4 per-pixel supersampling: a browser draws
+/// smooth curves, and the previous hard 0/255 coverage made every rounded
+/// corner of every card, pill and table stair-step.
 fn make_mask_surface(w: u32, h: u32, r: [u32; 4]) -> Option<Surface<'static>> {
     let mut surface = Surface::new(w, h, PixelFormatEnum::ARGB8888).ok()?;
     let pitch = surface.pitch() as usize;
+    let radii_f = [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
+    let rect = (0.0f32, 0.0f32, w as f32, h as f32);
     surface.with_lock_mut(|buf| {
-        let radii_f = [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
-        let rect = SdlRect::new(0, 0, w, h);
-        for (y, x1, x2) in rounded_rect_spans(rect, radii_f) {
-            if y < 0 || y as usize >= h as usize {
-                continue;
-            }
-            for x in x1.max(0)..x2.min(w as i32).max(0) {
-                let idx = y as usize * pitch + x as usize * 4;
-                if idx + 3 < buf.len() {
-                    buf[idx] = 255;     // B
-                    buf[idx + 1] = 255; // G
-                    buf[idx + 2] = 255; // R
-                    buf[idx + 3] = 255; // A
+        for y in 0..h {
+            for x in 0..w {
+                let cov = rounded_rect_coverage(
+                    x as f32,
+                    y as f32,
+                    rect,
+                    radii_f,
+                    SAMPLES_PER_PIXEL_EDGE,
+                );
+                if cov > 0.0 {
+                    let idx = y as usize * pitch + x as usize * 4;
+                    if idx + 3 < buf.len() {
+                        buf[idx] = 255;                     // B
+                        buf[idx + 1] = 255;                 // G
+                        buf[idx + 2] = 255;                 // R
+                        buf[idx + 3] = (cov * 255.0) as u8; // A
+                    }
                 }
             }
         }
     });
     Some(surface)
+}
+
+/// Sub-pixel samples per axis when antialiasing rounded corners.
+const SAMPLES_PER_PIXEL_EDGE: u32 = 4;
+
+/// Fractional coverage of the pixel whose top-left corner sits at (px, py)
+/// for a rounded rectangle, by supersampling `n × n` points per pixel.
+fn rounded_rect_coverage(
+    px: f32,
+    py: f32,
+    rect: (f32, f32, f32, f32),
+    radii: [f32; 4],
+    n: u32,
+) -> f32 {
+    let (rx, ry, rw, rh) = rect;
+    if rw <= 0.0 || rh <= 0.0 {
+        return 0.0;
+    }
+    let [tl, tr, br, bl] = radii;
+    if tl <= 0.0 && tr <= 0.0 && br <= 0.0 && bl <= 0.0 {
+        return 1.0; // straight edges: every pixel of the fill is fully covered
+    }
+    let step = 1.0 / n as f32;
+    let mut inside = 0u32;
+    let total = n * n;
+    for j in 0..n {
+        for i in 0..n {
+            let sx = px + (i as f32 + 0.5) * step;
+            let sy = py + (j as f32 + 0.5) * step;
+            if rounded_rect_contains(sx, sy, rx, ry, rw, rh, tl, tr, br, bl) {
+                inside += 1;
+            }
+        }
+    }
+    inside as f32 / total as f32
+}
+
+/// Point-in-rounded-rectangle test with per-corner radii.
+#[allow(clippy::too_many_arguments)]
+fn rounded_rect_contains(
+    x: f32,
+    y: f32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+) -> bool {
+    if x < rx || y < ry || x >= rx + rw || y >= ry + rh {
+        return false;
+    }
+    // Distance to each corner's circle centre when inside its corner zone.
+    let corners = [
+        (rx + tl, ry + tl, tl, x < rx + tl && y < ry + tl),
+        (rx + rw - tr, ry + tr, tr, x >= rx + rw - tr && y < ry + tr),
+        (rx + rw - br, ry + rh - br, br, x >= rx + rw - br && y >= ry + rh - br),
+        (rx + bl, ry + rh - bl, bl, x < rx + bl && y >= ry + rh - bl),
+    ];
+    for (cx, cy, r, in_zone) in corners {
+        if in_zone {
+            let dx = x - cx;
+            let dy = y - cy;
+            return dx * dx + dy * dy <= r * r;
+        }
+    }
+    true
 }
 
 /// Paint the background color, background image/gradient, and border.
@@ -1162,12 +1462,12 @@ fn paint_background_and_border(
     // colours correctly (a `border-radius: 50%` spinner with a different
     // `border-top-color` used to fall back to straight edges — a diamond).
     if bg_color.a > 0.0 {
-        fill_rounded(canvas, textures, gpu, bg_rect, bg_radii, bg_color.to_sdl2_color());
+        fill_rounded(canvas, textures, gpu, bg_rect, bg_radii, bg_color.to_sdl2_color(), ctx.dpr);
     }
     paint_background_image(canvas, textures, gpu, layout_box, ctx, inner, inner_radii, opacity);
     if has_border {
         if !radii_zero {
-            paint_border_rounded(canvas, textures, gpu, rect, radii, widths, styles, colors, opacity);
+            paint_border_rounded(canvas, textures, gpu, rect, radii, widths, styles, colors, opacity, ctx.dpr);
         } else {
             paint_border_sides(canvas, rect, widths, styles, colors, opacity);
         }
@@ -1190,6 +1490,7 @@ fn paint_border_rounded(
     styles: [BorderStyle; 4],
     colors: [Color; 4],
     opacity: f32,
+    dpr: f32,
 ) {
     // Dashed/dotted/double edges keep the square-corner painter (rare with
     // rounded corners, and segments would need arc-aware clipping anyway).
@@ -1198,6 +1499,7 @@ fn paint_border_rounded(
         paint_border_sides(canvas, rect, widths, styles, colors, opacity);
         return;
     }
+    let dpr = dpr.max(1.0);
     let (top_w, right_w, bottom_w, left_w) = (
         widths[0].round().max(0.0),
         widths[1].round().max(0.0),
@@ -1209,19 +1511,21 @@ fn paint_border_rounded(
     if w <= 0 || h <= 0 {
         return;
     }
+    // Ring coverage is rasterised at device resolution (see fill_rounded)
+    // and blitted at the logical rect for a 1:1 landing on screen.
     let key = BorderRingKey {
-        w: w as u32,
-        h: h as u32,
+        w: (w as f32 * dpr).round().max(1.0) as u32,
+        h: (h as f32 * dpr).round().max(1.0) as u32,
         r: [
-            radii[0].round().max(0.0) as u32,
-            radii[1].round().max(0.0) as u32,
-            radii[2].round().max(0.0) as u32,
-            radii[3].round().max(0.0) as u32,
+            (radii[0] * dpr).round().max(0.0) as u32,
+            (radii[1] * dpr).round().max(0.0) as u32,
+            (radii[2] * dpr).round().max(0.0) as u32,
+            (radii[3] * dpr).round().max(0.0) as u32,
         ],
-        t: top_w as u32,
-        rr: right_w as u32,
-        b: bottom_w as u32,
-        l: left_w as u32,
+        t: (top_w * dpr).round().max(0.0) as u32,
+        rr: (right_w * dpr).round().max(0.0) as u32,
+        b: (bottom_w * dpr).round().max(0.0) as u32,
+        l: (left_w * dpr).round().max(0.0) as u32,
     };
     for (side, color) in [(0usize, colors[0]), (1, colors[1]), (2, colors[2]), (3, colors[3])] {
         let width = [top_w, right_w, bottom_w, left_w][side];
@@ -1269,7 +1573,9 @@ struct RingKeyShape {
 
 /// Build the coverage surface for one side of a rounded border ring.
 /// `side`: 0=top, 1=right, 2=bottom, 3=left. Corner pixels are split along
-/// the diagonal between the outer and inner corners, like browsers do.
+/// the diagonal between the outer and inner corners, like browsers do, and
+/// the ring edges are antialiased with 4×4 per-pixel supersampling (the old
+/// hard 0/255 rings made border curves look stair-stepped and ragged).
 fn make_border_ring_surface(
     w: u32,
     h: u32,
@@ -1288,50 +1594,61 @@ fn make_border_ring_surface(
         radii[2] as f32,
         radii[3] as f32,
     ];
-    let rect = SdlRect::new(0, 0, w.max(1), h.max(1));
-    let outer_spans = rounded_rect_spans(rect, radii_f);
-    let inner_w = (w as i32 - left as i32 - right as i32).max(0);
-    let inner_h = (h as i32 - top as i32 - bottom as i32).max(0);
-    let inner_rect = SdlRect::new(left as i32, top as i32, inner_w.max(0) as u32, inner_h.max(0) as u32);
+    let outer = (0.0f32, 0.0f32, w.max(1) as f32, h.max(1) as f32);
+    let inner = (
+        left as f32,
+        top as f32,
+        ((w as i32 - left as i32 - right as i32).max(0)) as f32,
+        ((h as i32 - top as i32 - bottom as i32).max(0)) as f32,
+    );
     let inner_radii = [
         (radii[0] as f32 - top.max(left) as f32).max(0.0),
         (radii[1] as f32 - top.max(right) as f32).max(0.0),
         (radii[2] as f32 - bottom.max(right) as f32).max(0.0),
         (radii[3] as f32 - bottom.max(left) as f32).max(0.0),
     ];
-    let inner_spans = rounded_rect_spans(inner_rect, inner_radii);
-    let inner_rows: std::collections::HashMap<i32, (i32, i32)> = inner_spans
-        .iter()
-        .map(|(y, x1, x2)| (*y, (*x1, *x2)))
-        .collect();
+    let iw = inner.2 as i32;
+    let ih = inner.3 as i32;
+    let inner_rect = SdlRect::new(inner.0 as i32, inner.1 as i32, iw.max(0) as u32, ih.max(0) as u32);
 
     surface.with_lock_mut(|buf| {
-        for (y, ox1, ox2) in outer_spans.iter() {
-            if *y < 0 || (*y as usize) >= h as usize {
-                continue;
-            }
-            let y = *y;
-            let inner_span = inner_rows.get(&y).copied();
-            for x in *ox1..*ox2 {
-                if x < 0 || x as usize >= w as usize {
+        for y in 0..h.max(1) {
+            for x in 0..w.max(1) {
+                // Supersample: coverage = (inside outer) − (inside inner).
+                let mut cov = 0u32;
+                let n = SAMPLES_PER_PIXEL_EDGE;
+                let step = 1.0 / n as f32;
+                let mut outer_hits = 0u32;
+                let mut inner_hits = 0u32;
+                for j in 0..n {
+                    for i in 0..n {
+                        let sx = x as f32 + (i as f32 + 0.5) * step;
+                        let sy = y as f32 + (j as f32 + 0.5) * step;
+                        let in_outer =
+                            rounded_rect_contains(sx, sy, outer.0, outer.1, outer.2, outer.3,
+                                radii_f[0], radii_f[1], radii_f[2], radii_f[3]);
+                        if in_outer {
+                            outer_hits += 1;
+                        }
+                        let in_inner = rounded_rect_contains(sx, sy, inner.0, inner.1, inner.2,
+                            inner.3, inner_radii[0], inner_radii[1], inner_radii[2], inner_radii[3]);
+                        if in_inner {
+                            inner_hits += 1;
+                        }
+                    }
+                }
+                if outer_hits <= inner_hits {
                     continue;
                 }
-                // Inside the inner rect (or its rounded spans): not border.
-                let in_ring = match inner_span {
-                    Some((ix1, ix2)) => !(x >= ix1 && x < ix2),
-                    None => true,
-                };
-                if !in_ring {
-                    continue;
-                }
-                // Assign the pixel to a side. Corner regions (left of/right of
-                // the inner rect AND above/below it) split along the diagonal
-                // from the outer corner to the inner corner.
+                cov = outer_hits - inner_hits;
+                let alpha = cov as f32 / (n * n) as f32;
+                // Assign the pixel to a side (centre sample decides, matching
+                // browsers' diagonal corner split).
                 let s = side_of_pixel(
-                    x,
-                    y,
-                    w as i32,
-                    h as i32,
+                    x as i32,
+                    y as i32,
+                    w.max(1) as i32,
+                    h.max(1) as i32,
                     inner_rect,
                     radii_f,
                     top as i32,
@@ -1342,12 +1659,13 @@ fn make_border_ring_surface(
                 if s != side {
                     continue;
                 }
-                let idx = (y as usize) * pitch + (x as usize) * 4;
+                let idx = y as usize * pitch + x as usize * 4;
                 if idx + 3 < buf.len() {
-                    buf[idx] = 255;
-                    buf[idx + 1] = 255;
-                    buf[idx + 2] = 255;
-                    buf[idx + 3] = 255;
+                    let a = (alpha * 255.0).round() as u8;
+                    buf[idx] = 255;     // B
+                    buf[idx + 1] = 255; // G
+                    buf[idx + 2] = 255; // R
+                    buf[idx + 3] = a;   // A
                 }
             }
         }
@@ -2499,9 +2817,14 @@ fn draw_text_run_blur(
     else {
         return;
     };
-    // Opacity rides on the texture's alpha modulation instead of being baked
-    // into the rasterised pixels, so a fading element keeps hitting the same
-    // cached texture instead of creating a new one every frame.
+    // HiDPI: rasterise glyphs at device resolution and blit them at the
+    // logical size, so with the renderer scaled by `dpr` the device rect
+    // matches the texture exactly (1:1) — text stays as sharp as a browser's
+    // on Retina / fractional-scaled displays instead of being upscaled.
+    let dpr = ctx.dpr.max(1.0);
+    let raster_px = font_size_px * dpr;
+    let raster_letter_spacing = letter_spacing * dpr;
+    let raster_word_spacing = word_spacing * dpr;
     let ink_color = style.color;
     let sdl_color = apply_opacity(style.color, opacity).to_sdl2_color();
     let alpha_mod = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -2536,21 +2859,22 @@ fn draw_text_run_blur(
             + i as f32 * line_height;
         let key = if blur > 0.0 {
             TextKey::with_blur(
-                line, style, font_size_px, ink_color, letter_spacing, word_spacing, blur,
+                line, style, raster_px, ink_color, raster_letter_spacing, raster_word_spacing,
+                blur * dpr,
             )
         } else {
             TextKey::new(
-                line, style, font_size_px, ink_color, letter_spacing, word_spacing,
+                line, style, raster_px, ink_color, raster_letter_spacing, raster_word_spacing,
             )
         };
         // Rasterise + upload only on a miss; repeat frames are a single blit.
         if text_cache.get(&key).is_none() {
             if let Some(face) = fonts.get_list(&style.font_family, style.font_weight, &style.font_style) {
                 if let Some(mut surface) = font::render_text_surface(
-                    face, line, font_size_px, ink_color, letter_spacing, word_spacing,
+                    face, line, raster_px, ink_color, raster_letter_spacing, raster_word_spacing,
                 ) {
-                    if blur > 0.5 {
-                        blur_surface(&mut surface, blur);
+                    if blur * dpr > 0.5 {
+                        blur_surface(&mut surface, blur * dpr);
                     }
                     text_cache.insert(textures, key.clone(), &surface);
                 }
@@ -2560,7 +2884,12 @@ fn draw_text_run_blur(
             let query = texture.query();
             texture.set_blend_mode(BlendMode::Blend);
             let _ = texture.set_alpha_mod(alpha_mod);
-            let dest = SdlRect::new(x as i32, line_y as i32, query.width, query.height);
+            let dest = SdlRect::new(
+                x as i32,
+                line_y as i32,
+                (query.width as f32 / dpr).round().max(1.0) as u32,
+                (query.height as f32 / dpr).round().max(1.0) as u32,
+            );
             let _ = canvas.copy(texture, None, dest);
         }
         let w = font::measure_line(line, &opts);
@@ -2876,6 +3205,38 @@ pub fn ascii_title(text: &str) -> String {
     out.trim().to_string()
 }
 
+/// Synchronise the renderer with the window's device pixel ratio.
+///
+/// Returns the logical window size plus the device pixel ratio, and applies
+/// `SDL_RenderSetScale(dpr, dpr)` so the renderer can keep drawing in
+/// logical (CSS) pixels while the framebuffer runs at native resolution.
+/// Call this once after window creation and again on every resize.
+///
+/// On an unscaled display `dpr` is 1.0 and nothing changes; on a HiDPI /
+/// fractional-scaled display this is what keeps text and edges crisp.
+pub fn apply_device_pixel_ratio(
+    canvas: &mut Canvas<Window>,
+) -> Result<(u32, u32, f32), String> {
+    let (logical_w, logical_h) = canvas.window().size();
+    let (device_w, device_h) = canvas.output_size()?;
+    // Use the raw ratio (no rounding): 1.25 / 1.5 fractional scales are real
+    // and must scale exactly, or the frame would be cropped (round(1.5) = 2
+    // draws 2× into a 1.5× framebuffer). Clamp at 1.0 against the odd 0-size
+    // frames some drivers emit at startup.
+    let dpr = if logical_w > 0 && logical_h > 0 {
+        let x = device_w as f32 / logical_w as f32;
+        let y = device_h as f32 / logical_h as f32;
+        let dpr = x.max(y).max(1.0);
+        if dpr.is_finite() { dpr } else { 1.0 }
+    } else {
+        1.0
+    };
+    canvas
+        .set_scale(dpr, dpr)
+        .map_err(|e| format!("cannot set the renderer scale: {}", e))?;
+    Ok((logical_w, logical_h, dpr))
+}
+
 /// Create an SDL2 window and canvas (with render targets enabled for
 /// transform/opacity compositing).
 pub fn create_window(
@@ -2895,6 +3256,12 @@ pub fn create_window(
             .window(title, width, height)
             .position_centered()
             .resizable()
+            // Declare HiDPI awareness: on scaled Wayland/macOS/Windows setups
+            // SDL then hands us the real device-pixel framebuffer, and the
+            // renderer scales drawing by the device pixel ratio instead of
+            // letting the OS stretch the window (which is what made the page
+            // look blurry next to a browser).
+            .allow_highdpi()
             .build()
             .map_err(|e| e.to_string())
     };

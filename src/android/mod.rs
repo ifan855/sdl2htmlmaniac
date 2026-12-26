@@ -56,11 +56,16 @@ pub fn sdl_main(_argc: i32, _argv: *const *const std::os::raw::c_char) -> i32 {
         }
     };
 
-    let (width, height) = canvas
-        .output_size()
-        .unwrap_or((1080, 1920));
+    let (width, height, dpr) = match render::apply_device_pixel_ratio(&mut canvas) {
+        Ok((w, h, dpr)) => (w, h, dpr),
+        Err(e) => {
+            eprintln!("Failed to query the window size: {}", e);
+            return 1;
+        }
+    };
     app.ctx.viewport_width = width as f32;
     app.ctx.viewport_height = height as f32;
+    app.ctx.dpr = dpr;
     app.relayout();
 
     let mut event_pump = match sdl_context.event_pump() {
@@ -89,19 +94,32 @@ pub fn sdl_main(_argc: i32, _argv: *const *const std::os::raw::c_char) -> i32 {
                     running = false;
                 }
                 Event::Window {
-                    win_event: WindowEvent::Resized(w, h),
+                    win_event: WindowEvent::Resized(_, _),
                     ..
                 }
                 | Event::Window {
-                    win_event: WindowEvent::SizeChanged(w, h),
+                    win_event: WindowEvent::SizeChanged(_, _),
                     ..
                 } => {
-                    app.ctx.viewport_width = w as f32;
-                    app.ctx.viewport_height = h as f32;
+                    // Rotation / split-screen: re-query the logical size and
+                    // the device pixel ratio instead of trusting the event
+                    // values (they are device pixels, the layout runs in
+                    // logical CSS pixels).
+                    if let Ok((w, h, dpr)) = renderer.sync_device_pixel_ratio() {
+                        app.ctx.viewport_width = w as f32;
+                        app.ctx.viewport_height = h as f32;
+                        app.ctx.dpr = dpr;
+                    }
                     app.dirty = true;
                 }
                 Event::FingerDown { finger_id, x, y, .. } => {
-                    let (px, py) = to_pixels(x, y, width, height);
+                    // Finger coordinates are normalised 0–1; convert with the
+                    // CURRENT viewport (rotation changes it mid-session).
+                    let (vw, vh) = (
+                        app.ctx.viewport_width as u32,
+                        app.ctx.viewport_height as u32,
+                    );
+                    let (px, py) = to_pixels(x, y, vw, vh);
                     // Taps hover and press like a mouse click: the app's
                     // pointer pipeline handles :hover/:active, drag
                     // detection and click activation on release.
@@ -116,7 +134,11 @@ pub fn sdl_main(_argc: i32, _argv: *const *const std::os::raw::c_char) -> i32 {
                     if id != finger_id {
                         continue;
                     }
-                    let (px, py) = to_pixels(x, y, width, height);
+                    let (vw, vh) = (
+                        app.ctx.viewport_width as u32,
+                        app.ctx.viewport_height as u32,
+                    );
+                    let (px, py) = to_pixels(x, y, vw, vh);
                     // Keep drag detection alive so releasing after a scroll
                     // does not click through (the app cancels the click when
                     // a drag started).
@@ -128,7 +150,11 @@ pub fn sdl_main(_argc: i32, _argv: *const *const std::os::raw::c_char) -> i32 {
                     finger = Some((id, px, py));
                 }
                 Event::FingerUp { finger_id, x, y, .. } => {
-                    let (px, py) = to_pixels(x, y, width, height);
+                    let (vw, vh) = (
+                        app.ctx.viewport_width as u32,
+                        app.ctx.viewport_height as u32,
+                    );
+                    let (px, py) = to_pixels(x, y, vw, vh);
                     if finger.map(|(id, _, _)| id) == Some(finger_id) {
                         app.handle_mouse_up(MouseButton::Left, px, py);
                         finger = None;

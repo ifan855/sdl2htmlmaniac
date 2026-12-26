@@ -107,11 +107,11 @@ fn main() -> Result<()> {
             canvas.window_mut().set_title(&render::ascii_title(&text));
         }
     }
-    let (width, height) = canvas
-        .output_size()
-        .map_err(|e| anyhow!("Failed to get window size: {}", e))?;
+    let (width, height, dpr) = render::apply_device_pixel_ratio(&mut canvas)
+        .map_err(|e| anyhow!("Failed to query the window size: {}", e))?;
     app.ctx.viewport_width = width as f32;
     app.ctx.viewport_height = height as f32;
+    app.ctx.dpr = dpr;
     app.relayout();
 
     // Screenshot mode: render one frame to a file and exit.
@@ -168,11 +168,21 @@ fn main() -> Result<()> {
                     running = false;
                 }
                 Event::Window {
-                    win_event: WindowEvent::Resized(w, h),
+                    win_event: WindowEvent::Resized(_, _),
+                    ..
+                }
+                | Event::Window {
+                    win_event: WindowEvent::SizeChanged(_, _),
                     ..
                 } => {
-                    app.ctx.viewport_width = w as f32;
-                    app.ctx.viewport_height = h as f32;
+                    // Re-query the logical size and the device pixel ratio:
+                    // scaled/HiDPI displays change both when the window moves
+                    // between monitors or resizes.
+                    if let Ok((w, h, dpr)) = renderer.sync_device_pixel_ratio() {
+                        app.ctx.viewport_width = w as f32;
+                        app.ctx.viewport_height = h as f32;
+                        app.ctx.dpr = dpr;
+                    }
                     app.dirty = true;
                 }
                 Event::Window {

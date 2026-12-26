@@ -19,7 +19,7 @@ markup5ever_rcdom = "0.3"
 cssparser = "0.31"
 selectors = "0.26"
 
-sdl2 = "0.38"
+sdl2 = "0.39"
 
 # Fonts
 fontdue = "0.9"
@@ -51,7 +51,7 @@ euclid = "0.22"
 
 # Android builds SDL2 from source (bundled) so the APK ships libSDL2.so.
 [target.'cfg(target_os = "android")'.dependencies]
-sdl2 = { version = "0.38", features = ["bundled"] }
+sdl2 = { version = "0.39", features = ["bundled"] }
 
 [features]
 default = ["media-mpv"]

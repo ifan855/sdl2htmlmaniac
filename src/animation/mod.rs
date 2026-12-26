@@ -266,6 +266,81 @@ fn split_value_tokens(value: &str) -> Vec<String> {
     tokens
 }
 
+/// Split the argument list of one CSS function (`"1.015, 1.015"`,
+/// `"10px 5px"`, `"-7px"`) into its individual arguments.
+///
+/// Commas and whitespace both separate arguments at this level, which is
+/// what makes `scale(1, 1)` — the serialized form of a uniform `scale(1)` —
+/// interpolate the same way browsers do. Without the comma split, the whole
+/// `"1, 1"` string was treated as one token, `f32` parsing failed, and every
+/// two-argument transform/transition snapped at 50% instead of animating.
+fn split_arg_tokens(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in value.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            c if (c.is_whitespace() || c == ',') && depth == 0 => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Interpolate the argument lists of one transform/filter function, padding
+/// the sides to a common argument count the way CSS does:
+/// `scale(x)` ≡ `scale(x, x)`, `translate(x)` ≡ `translate(x, 0)`,
+/// `skew(x)` ≡ `skew(x, 0)`.
+///
+/// The engine serializes a uniform `scale(1.015)` as the two-argument form,
+/// while an identity expansion produces `scale(1)` — without this padding
+/// the two sides "don't match" and the transition snaps at 50% again.
+fn interpolate_fn_args(name: &str, from: &str, to: &str, t: f32) -> Option<String> {
+    let mut a = split_arg_tokens(from);
+    let mut b = split_arg_tokens(to);
+    if a.len() != b.len() {
+        let lower = name.to_lowercase();
+        match (lower.as_str(), a.len(), b.len()) {
+            ("scale", 1, n) if n > 1 => {
+                let f = a[0].clone();
+                a.resize(n, f);
+            }
+            ("scale", n, 1) if n > 1 => {
+                let f = b[0].clone();
+                b.resize(n, f);
+            }
+            ("translate", 1, n) if n > 1 => a.resize(n, "0".to_string()),
+            ("translate", n, 1) if n > 1 => b.resize(n, "0".to_string()),
+            ("skew", 1, n) if n > 1 => a.resize(n, "0deg".to_string()),
+            ("skew", n, 1) if n > 1 => b.resize(n, "0deg".to_string()),
+            _ => return None,
+        }
+    }
+    if a.is_empty() {
+        return Some(String::new());
+    }
+    let mut out = Vec::with_capacity(a.len());
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        out.push(interpolate_token(ta, tb, t)?);
+    }
+    Some(out.join(", "))
+}
+
 /// Split `name(args)` into its name and argument text.
 fn split_function(token: &str) -> Option<(String, String)> {
     let open = token.find('(')?;
@@ -319,7 +394,10 @@ fn interpolate_token(from: &str, to: &str, t: f32) -> Option<String> {
         (split_function(from), split_function(to))
     {
         if name_a.eq_ignore_ascii_case(&name_b) {
-            let inner = interpolate_value(&args_a, &args_b, t)?;
+            // Interpolate the function's argument list (comma-aware and
+            // padded, so `scale(1)` ↔ `scale(1.015, 1.015)` animates like a
+            // browser instead of swapping at the midpoint).
+            let inner = interpolate_fn_args(&name_a, &args_a, &args_b, t)?;
             return Some(format!("{}({})", name_a, inner));
         }
         return None;
@@ -376,7 +454,9 @@ fn identity_function(token: &str) -> Option<String> {
         return None;
     }
     let scale_like = lower.starts_with("scale");
-    let parts = split_value_tokens(&args);
+    // Split on commas as well as whitespace so `scale(1, 1)` /
+    // `translate(10px, 5px)` keep the same argument count on both sides.
+    let parts = split_arg_tokens(&args);
     if parts.is_empty() {
         return Some(format!("{}({})", name, if scale_like { "1" } else { "0" }));
     }
@@ -391,7 +471,7 @@ fn identity_function(token: &str) -> Option<String> {
             }
         })
         .collect();
-    Some(format!("{}({})", name, identity.join(" ")))
+    Some(format!("{}({})", name, identity.join(", ")))
 }
 
 /// Replace `none` with the identity form of the other side's function list.
@@ -564,6 +644,70 @@ mod tests {
         // Non-interpolable values flip at the midpoint.
         assert_eq!(interpolate("solid", "dashed", 0.4), "solid");
         assert_eq!(interpolate("solid", "dashed", 0.6), "dashed");
+    }
+
+    /// The engine serializes a uniform `scale(1.015)` as the two-argument
+    /// `scale(1.015, 1.015)`; a hover transition from `none` must expand to
+    /// a matching argument count and animate, not swap at the midpoint.
+    #[test]
+    fn interpolate_none_to_two_arg_scale() {
+        let to = "translateY(-7px) scale(1.015, 1.015)";
+        for t in [0.1f32, 0.25, 0.4, 0.6, 0.9] {
+            let v = interpolate("none", to, t);
+            assert!(
+                !v.eq_ignore_ascii_case("none") && !v.contains("1.015"),
+                "t={}: mid-transition value must be interpolated, got {:?}",
+                t,
+                v
+            );
+            let mid = interpolate("none", to, 0.5);
+            assert!(mid.starts_with("translateY(-3.5px) scale(1.007"), "got {:?}", mid);
+        }
+    }
+
+    /// Single-argument forms must pad to the other side's argument count
+    /// (`scale(x)` ≡ `scale(x, x)`), including through a `none` identity.
+    #[test]
+    fn interpolate_arg_count_padding() {
+        let v = interpolate("scale(1)", "scale(1.015, 1.015)", 0.5);
+        assert!(v.starts_with("scale(1.007"), "got {:?}", v);
+        let v = interpolate("translate(10px)", "translate(30px, 8px)", 0.5);
+        assert!(v.starts_with("translate(20px, 4px"), "got {:?}", v);
+        let v = interpolate("none", "translate(20px, 8px)", 0.5);
+        assert!(v.starts_with("translate(10px, 4px"), "got {:?}", v);
+        // A uniform scale end value against a `none` start: identity expands
+        // to the two-argument form and animates.
+        let v = interpolate("none", "scale(2, 2)", 0.25);
+        assert!(v.starts_with("scale(1.25, 1.25"), "got {:?}", v);
+    }
+
+    /// The hover lift demo flow: none → translateY(-7px) scale(1.015) over
+    /// eased progress must produce monotonically moving intermediate values
+    /// in both directions (forward and the reverse transition on unhover).
+    #[test]
+    fn hover_lift_transition_interpolates_forward_and_back() {
+        let end = "translateY(-7px) scale(1.015, 1.015)";
+        let forward: Vec<String> = [0.0f32, 0.2, 0.5, 0.8, 1.0]
+            .iter()
+            .map(|&t| interpolate("none", end, t))
+            .collect();
+        assert!(forward[0].contains("translateY(0px"), "start at identity, got {:?}", forward[0]);
+        assert!(forward[4].contains("translateY(-7px"), "end value kept, got {:?}", forward[4]);
+        // Distinct intermediate frames prove the animation actually moves.
+        let uniq: std::collections::HashSet<&String> = forward.iter().collect();
+        assert_eq!(uniq.len(), forward.len(), "no duplicated frames: {:?}", forward);
+
+        let back: Vec<String> = [0.2f32, 0.5, 0.8]
+            .iter()
+            .map(|&t| interpolate(end, "none", t))
+            .collect();
+        for v in &back {
+            assert!(
+                !v.eq_ignore_ascii_case("none") && !v.contains("-7px"),
+                "reverse transition must interpolate, got {:?}",
+                v
+            );
+        }
     }
 
     #[test]

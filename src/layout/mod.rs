@@ -47,6 +47,12 @@ pub struct LayoutContext {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub root_font_size: f32,
+    /// Device-pixel ratio (drawing scale): 1.0 on unscaled displays, 2.0 on a
+    /// Retina/HiDPI screen, 1.25/1.5 at fractional OS scaling. Layout and CSS
+    /// lengths stay in logical pixels; the renderer scales drawing by this
+    /// and rasterises text (and rounded masks) at device resolution so the
+    /// page is as sharp as a browser's instead of upscaled-blurry.
+    pub dpr: f32,
     /// Monotonic document epoch: bumped on every relayout so the renderer's
     /// effect/backdrop caches can tell stale composites from current ones.
     pub frame_epoch: u64,
@@ -67,6 +73,7 @@ impl Default for LayoutContext {
             viewport_width: 800.0,
             viewport_height: 600.0,
             root_font_size: 16.0,
+            dpr: 1.0,
             frame_epoch: 0,
             style_overrides: HashMap::new(),
             assets: Rc::new(RefCell::new(AssetStore::new(None))),
